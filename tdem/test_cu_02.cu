@@ -73,7 +73,10 @@ int main(int argc, char **argv) try
     bool energyBalance = false;
     if (argc>=4) dom.UseVelocityVerlet = atoi(argv[3])!=0;
     if (argc>=5) energyBalance         = atoi(argv[4])!=0;
+    size_t coulombMode = 0;
+    if (argc>=6) coulombMode = (size_t)atoi(argv[5]);
     dom.SetEnergyBalance(energyBalance);
+    dom.SetSphereCoulombMode(coulombMode);
     double dt = 1.0e-5;      // time step
     double g = 980.0;        // gravity acceleration
     double angveltab = 10.0; // angular velocity of the sliding block

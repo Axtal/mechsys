@@ -164,6 +164,7 @@ public:
     double MaxDim          ();                                                                                  ///< Calculate maximun size of free particles
     void ResetContacts     ();                                                                                  ///< Reset the contact list
     void SetEnergyBalance (bool yes);      ///< Point the contact kernels at the energy-balance variants (yes) or the baseline ones (no)
+    void SetSphereCoulombMode (size_t mode); ///< Sphere Coulomb friction model: 0 legacy, 1 LAMMPS, 2 PFC, 3 Yade (2 and 3 run on the CPU path only)
     bool EmitEnergyBalance (void) const;   ///< Should the energy-balance contact datasets/attributes be written?
     void UpdateContacts    ();                                                                                  ///< Update all the contact lists
     void EnergyOutput      (size_t IdxOut, std::ostream & OutFile);                                             ///< Output of the energy variables
@@ -436,6 +437,30 @@ inline void Domain::SetEnergyBalance (bool yes)
 #endif
 }
 
+inline void Domain::SetSphereCoulombMode (size_t mode)
+{
+    // 0 legacy elastic cap with dashpot, 1 LAMMPS total-force cap, 2 PFC elastic cap
+    // with the dashpot off while sliding, 3 Yade total normal limit with an elastic
+    // tangential cap.  The CUDA kernels implement 0 and 1 and warn once when a
+    // CPU-only mode is clamped; selecting a mode again re-arms that warning.
+    if (mode>3)
+        throw new Fatal("SphereCoulombMode must be 0 (legacy), 1 (LAMMPS), 2 (PFC) or 3 (Yade), got %zd",mode);
+    SphereCoulombMode = mode;
+    SphereCoulombModeCpuOnlyWarned = false;
+}
+
+inline char const * SphereCoulombModeName (size_t mode)
+{
+    switch (mode)
+    {
+        case 0: return "legacy elastic cap with dashpot";
+        case 1: return "LAMMPS total-force cap";
+        case 2: return "PFC elastic cap, dashpot off while sliding";
+        case 3: return "Yade total normal limit, elastic tangential cap";
+    }
+    return "unknown";
+}
+
 inline bool Domain::EmitEnergyBalance (void) const
 {
 #ifdef USE_CUDA
@@ -650,6 +675,7 @@ inline void Domain::Solve (double tf, double dt, double dtOut, ptFun_t ptSetup, 
     printf("%s  Verlet distance                           =  %g%s\n"        ,TERM_CLR2, Alpha                                , TERM_RST);
     printf("%s  Velocity Verlet integrator                =  %s%s\n"        ,TERM_CLR2, UseVelocityVerlet?"on":"off"                , TERM_RST);
     printf("%s  Energy balance tracking                   =  %s%s\n"        ,TERM_CLR2, EnergyBalance?"on":"off"                    , TERM_RST);
+    printf("%s  Coulomb friction model                    =  %zd (%s)%s\n" ,TERM_CLR2, SphereCoulombMode, SphereCoulombModeName(SphereCoulombMode), TERM_RST);
     printf("%s  Suggested Time Step                       =  %g%s\n"        ,TERM_CLR5, 0.1*sqrt(MinMass/(MaxKn+MaxBn))      , TERM_RST);
     if (Xmax-Xmin>1.0e-12)
     printf("%s  Periodic Boundary conditions in X between =  %g and %g%s\n" ,TERM_CLR5, Xmin, Xmax                           , TERM_RST);

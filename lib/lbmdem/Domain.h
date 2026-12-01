@@ -85,6 +85,7 @@ public:
     // before Solve: the coupled loop reads them when it selects the DEM stages.
     void SetDEMIntegrator   (bool VelocityVerlet) { DEMDOM.UseVelocityVerlet = VelocityVerlet; } ///< false = position Verlet, true = velocity Verlet
     void SetDEMEnergyBalance(bool On)             { DEMDOM.SetEnergyBalance(On); }               ///< record the DEM energy tracks
+    void SetDEMCoulombMode  (size_t Mode)         { DEMDOM.SetSphereCoulombMode(Mode); }         ///< sphere Coulomb friction model (0 legacy, 1 LAMMPS, 2 PFC, 3 Yade)
     
 #ifdef USE_HDF5    
     void WriteXDMF         (char const * FileKey);                                      ///< Save a xdmf file for visualization
@@ -741,6 +742,7 @@ inline void Domain::Solve(double Tf, double dtOut, ptDFun_t ptSetup, ptDFun_t pt
     printf("%s  Verlet distance                           =  %g%s\n"        ,TERM_CLR2, Alpha                                                     , TERM_RST);
     printf("%s  Velocity Verlet integrator                =  %s%s\n"        ,TERM_CLR2, DEMDOM.UseVelocityVerlet?"on":"off"        , TERM_RST);
     printf("%s  Energy balance tracking                   =  %s%s\n"        ,TERM_CLR2, DEMDOM.EnergyBalance?"on":"off"            , TERM_RST);
+    printf("%s  Coulomb friction model                    =  %zd (%s)%s\n" ,TERM_CLR2, DEMDOM.SphereCoulombMode, DEM::SphereCoulombModeName(DEMDOM.SphereCoulombMode), TERM_RST);
     printf("%s  Suggested Time Step                       =  %g%s\n"        ,TERM_CLR5, 0.1*sqrt(MinMass/(MaxKn+MaxBn))                           , TERM_RST);
     printf("%s  Suggested Verlet distance                 =  %g or  %g%s\n" ,TERM_CLR5, 0.5*MinDmax, 0.25*(MinDmax + DEMDOM.MaxDmax)              , TERM_RST);
     if (PeriodicX)

@@ -267,15 +267,49 @@ The single-body case is latency bound (73 us/step), so VV's two extra kernel
 launches cost 2.7 us there; do not quote that as a throughput loss.
 
 **Test switches.** Every DEM and LBM-DEM test takes the same two trailing
-arguments, `<integrator> <energy>` (`0`/`1` each; both default to `0`). No test
-prints them itself: `Domain::Solve` reports both in its banner, immediately
-after the Verlet distance, so the library -- not each driver -- says what ran:
+arguments, `<integrator> <energy>` (`0`/`1` each; both default to `0`), and
+`test_01`, `test_02`, `test_cu_01` and `test_cu_02` take a third one, the
+sphere Coulomb friction model (`0`..`3`, default `0`). No test prints them
+itself: `Domain::Solve` reports all three in its banner, immediately after the
+Verlet distance, so the library -- not each driver -- says what ran:
 
 ```
   Verlet distance                           =  0.05
   Velocity Verlet integrator                =  on
   Energy balance tracking                   =  on
+  Coulomb friction model                    =  0 (legacy elastic cap with dashpot)
 ```
+
+The switch is `dom.SetSphereCoulombMode(mode)` (the member `SphereCoulombMode`
+is public too, and a restart file carries it); a coupled domain uses
+`dom.SetDEMCoulombMode(mode)`. The four laws differ in three independent
+choices -- what the friction limit multiplies (`mu*|Fn|` for 0/2,
+`mu*|Fn_total|` including the normal dashpot for 1/3), which force triggers
+sliding (total for 1, elastic for 0/2/3), and whether the tangential dashpot
+acts while sliding (only 2 drops it):
+
+| mode | name | CPU | CUDA |
+| --- | --- | --- | --- |
+| 0 | legacy elastic cap with dashpot (default) | yes | yes |
+| 1 | LAMMPS total-force cap | yes | yes |
+| 2 | PFC elastic cap, dashpot off while sliding | yes | clamps to 0, warns once |
+| 3 | Yade total normal limit, elastic tangential cap | yes | clamps to 0, warns once |
+
+The mode is honoured only for **sphere-sphere** pairs: `Domain` builds a
+`CInteractonSphere` when both particles of a pair have a single vertex
+(`MostlySpheres=false`), and the fast `CalcForceSphere` path used when
+`MostlySpheres=true` applies the same four branches. Any pair that contains a
+Voronoi particle -- a cube, a plane, a rough wall -- gets a plain `CInteracton`,
+which has no Coulomb mode at all. A cube-on-plane case (`test_01`,
+`test_cu_01`) or a sphere resting on a Voronoi `AddPlane` (`test_02`,
+`test_cu_02`) therefore ignores the setting even though `Solve` prints it, and
+the banner is not evidence that the mode was applied.
+
+Because the three choices act only through the dashpot terms, the laws
+coincide whenever those terms are zero or negligible: `Gt=0` with no normal
+relative velocity makes all four expressions identical, which is why a
+steady-contact case cannot distinguish them. A case with an active normal
+dashpot (`Gn!=0` under impacts) or `Gt!=0` does separate them.
 
 The coupled `LBMDEM::Domain::Solve` prints the same two lines for its DEM
 sub-domain. Keep the reporting in `Solve`: a driver that echoes the flags is
@@ -283,12 +317,12 @@ duplicating the library and goes stale when the defaults change.
 
 ```bash
 cd /home/sergio/mechsys/tdem
-./test_01 1 0                   # CPU: <integrator> <energy>
+./test_01 1 0                   # CPU: <integrator> <energy> [coulomb]
 ./test_02 1 0
 ./test_periodic tper 4 4.0 1 0  # <key> <Nproc> <dthoot> <integrator> <energy>
 ./test_saveload 1 100 100 1 1   # <Nproc> <steps before save> <steps after load>
-./test_cu_01 1 10.0 1 0         # <Nproc> <Tf> <integrator> <energy>
-./test_cu_02 1 10.0 1 0
+./test_cu_01 1 10.0 1 0 1       # <Nproc> <Tf> <integrator> <energy> <coulomb>
+./test_cu_02 1 10.0 1 0 1
 ./test_cu_03 1 0.05 128 10.0 1 1  # <Nproc> <Alpha> <Nthread> <Tf>
 ./test_cu_04 tpercu 1 4.0 0.0 1 1  # <key> <Nproc> <dthoot> <qin>; reads <key>.inp
 cd ../tlbmdem
@@ -332,9 +366,19 @@ coupled case went from 600 error lines to 0 over 200 frames, the real
 `tlbmdem_cu_04 24 256 1 1` produces 0, and `tclbm03` (which exercises `Save` as
 well) writes `F_0/F_1/Ncell/Nx/Ny/Nz/Solid_0/...` with 0 errors.
 
-Output volume to expect: at 100^3 a `_lbm_%04d.h5` frame is ~34 MB, so
-`tlbmdem_cu_04`'s 400 frames are >10 GB of LBM frames alone, beside the `_dem_`
-and `_dem_bf_` sets (150 s of running produced 11 GB).
+Two post-processing facts about those frames.  `Rho`/`Density_0` are only
+stored for fluid cells, so **every solid cell reads back as `rho = 0`**;
+cross-section integrals, drag balances and `1/rho` normalisations must mask
+`Gamma > 0.5` or they mix in zeros.  And `Dom.Sc` defaults to **0.17**, so the
+Smagorinsky term in `CollideSC`/`cudaCollideSC`
+(`tau = (tau + sqrt(tau^2 + 6*Q*Sc/rho))/2`) is active unless the case sets
+`Dom.Sc = 0`; that raises the effective viscosity in any strained region and
+is not wanted in a laminar calibration run.
+
+A `_lbm_%04d.h5` frame holds `Density_%d` per layer, one `Gamma`,
+`Velocity_%d` per layer and the grid dimensions, and is written beside the
+`_dem_` and `_dem_bf_` sets of the same output step, so the cost grows with
+`Ncells` and `Nl`.
 
 The switch is a plain domain member in every case (`dom.UseVelocityVerlet`,
 `dom.SetEnergyBalance(eb)`; `dom.SetDEMIntegrator(vv)`/
@@ -1186,60 +1230,6 @@ the `ContactLaw==1` case (it adds `|| ContactLaw==1` to the creation test);
 the linear case still crashes. Treat `MostlySpheres` as broken until
 `PairtoCInt[hash]` is null-checked, and prefer `MostlySpheres = false` +
 `CInteractonSphere` (as `PID_v2`, `TX_PID_periodic` and the new tests do).
-
-### `tdem/ttt` triaxial test: restart does not work
-
-`ttt <key> <ncores>` reads `<key>.inp` from the current directory.  With
-`ptype = state` it restarts from `state.hdf5`.  **That path is broken in the
-current binary** (`HEAD` `4a567cc`): the run aborts at the first step of the
-hold, printing `Index = 49300`, producing NaN, and dying with
-`terminate called after throwing an instance of 'Fatal*'` (exit 134).
-
-Cause, from `ttt.cpp` around line 640:
-
-- `Domain::Load` restores the interaction list, and that list still contains
-  the six wall (platen) particles at indices `NP-6 .. NP-1`.
-- `DelParticles(-2..-7)` then deletes those walls.
-- `GenBoundingBox(-2, ...)` recreates six walls *at the same indices*, so the
-  restored contact records now point at freshly built particles while carrying
-  stale `Kn/Kt/Gn/Gt/Mu`, and the force comes out NaN.
-
-It fails even for a state written by the same binary (`gen_b.hdf5`, `Time=100`,
-walls tagged `-2..-7`) and for the untouched original input, so it is not a
-consequence of editing the `.inp`.
-
-Other `ttt` facts:
-
-- `Domain::Save(key)` writes `Time`, `Xmin/Xmax`, ... and is the nominally
-  restartable format.  Older `*_b.hdf5` files (e.g. the Oct-15
-  `fine/ttt_b.hdf5`) lack `Time`/`Xmin` and also restart to NaN -- do not use
-  them as restart states.
-- `T0` is the total compression time: stage a ramps `0 -> T0/2`, stage b holds
-  `T0/2 -> T0`.  `dat.tspan = T0/2 - dom.Time` is evaluated *before* stage a,
-  so **never shorten `T0` below `2*Time` on a restart**: a negative `tspan`
-  drives the stress servo backwards.
-- `dtOut` is global to both stages.  For a fine cadence on the hold only, run
-  from a fresh packing, delete the stage-a `_a_*` frames as they appear, and
-  stop the process once the wanted number of `_b_*` frames exist.
-- `WriteBF` writes `<key>_b_bf_NNNN.h5` (datasets `Branch`, `Normal`,
-  `Position`, `Rolling`, `Tangential`, `ID1`, `ID2`; about 9.2 MB per frame at
-  `NP=49306`).  There are no velocity fields in those files.
-- The stored cadence `dtOut=0.05` is `0.90` of the contact vibration period
-  `T = 2*pi*sqrt(mu_red/Kn) = 0.0557` (`m = rho*(4/3)*pi*R^3 = 1.5708`,
-  `mu_red = 0.7854`, `Kn = 1e4`), so increments read at `dt <~ 0.05` are
-  aliased.  Measured on the 49300-sphere packings: the local exponent of
-  `<df^2>` rises to `1.8` and `K2` collapses below `T`; see
-  `/home/sergio/ttt_compare/README.md`.
-- Post-processing facts worth not rediscovering: the increment flatness
-  `m4/m2^2 = K4/(K2^2 dt) = kappa4+3` of the force magnitude diverges as
-  `dt^-1` (`4.5 -> 79.8`, ordered; `4.0 -> 75.0`, random) between `dt=0.25` and
-  `dt=0.005`, which is the signature of contact birth/death jumps, not of a
-  diffusion.  So no `dt -> 0` Fokker--Planck limit exists and Pawula's theorem
-  yields only a deterministic transport equation there.
-- `/home/sergio/ttt_compare/pawula.py` exceeds the 600 s bash cap when it
-  processes both packings in one pass (it reads ~9 GB of `bf` frames per run).
-  It takes a run selector (`python3 pawula.py ord` / `rnd`) and merges into
-  `pdfform/pawula.json`.  `fine_lag.py` handles both in one pass.
 
 ## 8. Current working-tree state
 

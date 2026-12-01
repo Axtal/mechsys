@@ -37,9 +37,12 @@ int main(int argc, char **argv) try
     if (argc>=2) velocityVerlet = atoi(argv[1])!=0;
     bool energyBalance  = false;
     if (argc>=3) energyBalance  = atoi(argv[2])!=0;
+    size_t coulombMode = 0;
+    if (argc>=4) coulombMode = (size_t)atoi(argv[3]);
     DEM::Domain dom;
     dom.UseVelocityVerlet = velocityVerlet;
     dom.SetEnergyBalance  (energyBalance);
+    dom.SetSphereCoulombMode(coulombMode);
     double dt = 1.0e-5;     // time step
     double g = 9.8;         // gravity acceleration
     double velocity = 10.0; // velocity of the sliding block.
