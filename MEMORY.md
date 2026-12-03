@@ -18,7 +18,9 @@ The detailed architecture and verification procedures remain in
 - The real headers are in `lib/`; `mechsys` is a symlink to `lib/`. Include
   headers as `<mechsys/dem/...>`.
 - There is no single MechSys executable. Tests under `tdem/`, `tlbmdem/`,
-  `tflbm/`, `tlbmmpm/`, etc. are the entry points.
+  `tflbm/`, `tlbmmpm/`, `tmpm/`, and `tlbm/` are the entry points.
+- Cite example code only by checked-in paths under those directories. Do not
+  cite external, removed, or hypothetical source files in this memory.
 - Build individual targets from their test directory:
   ```bash
   cd tdem
@@ -189,10 +191,24 @@ FLBM code facts:
 - Both active CPU and GPU paths report the raw second moment,
   `u = sum_k f_k c_k / rho`. `StreamEFS_SRT` has a different convention and is
   not the path used by `Solve`; do not apply a blind half-force correction.
+- Constructors allocate `G`/`Gs`/`Rhoref`/`Psi` and never write values: a
+  Navier-Stokes driver must set `dom.G[0]`/`dom.Gs[0]` (0 = no multiphase force)
+  before `Solve`, or a stale `G[0]` silently turns on the cell-pair force path.
+- `Solve` sets `tout = Time` and writes only while `Time < Tf`, so `dtOut >= Tf`
+  yields a single frame; `dtOut < Tf` is a driver precondition.
+- Collide kernels use `tau = 0.5*(tau0 + sqrt(tau0^2 + 6*Q*Sc/rho))` with
+  default `Sc = 0.17`; BGK requires an explicit `dom.Sc = 0`.
+- Streaming is periodic on all axes on both paths; a periodic closure cell
+  needs no boundary kernel, all other BCs go through the `Setup` callback.
+- `WriteXDMF` writes `Gamma` as the raw `IsSolid ? 1 : 0` mask; `Density_0` is
+  0 inside solid cells.
 - `Nthread` is the CUDA block size; `Nproc` affects host packing/transfers.
   There is no adaptive block-size controller.
 - A custom boundary kernel launched from `Setup` must use `dom.Nthread` for
   both block size and grid calculation; do not hard-code 256.
+- `cudaCollideAD` applies its entropic limiter only when `denom > 0` and
+  `temp > 0`; unguarded `tau*F/(F-Feq)` is `-inf` at `F==Feq`. Negative
+  layer-1 populations remaining after the two iterations are clamped to zero.
 
 ## 7. MPM and LBMMPM code facts
 
@@ -265,7 +281,7 @@ After changing `lib/dem/*`:
 ```bash
 cd /home/sergio/mechsys/tdem
 make -j8 test_periodic
-./test_periodic /home/sergio/mechsys/benchmarks/cpu_voronoi/tper_small 8
+./test_periodic tper 8
 make -j8 test_cu_01 test_cu_02 test_cu_03 test_cu_04
 ```
 

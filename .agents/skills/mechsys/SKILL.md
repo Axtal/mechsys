@@ -97,7 +97,7 @@ From the repository root:
 cd tdem
 make -j8 test_periodic
 make -j8 test_cu_01 test_cu_02 test_cu_03 test_cu_04
-./test_periodic ../benchmarks/cpu_voronoi/tper_small 8
+./test_periodic tper 8
 
 cd ../tlbmdem
 make -j8 tlbmdem01 tlbmdem02
@@ -109,9 +109,9 @@ make -j8 tlbmdem_cu_01
 `./test_cu_03 1 0.05 128`. Use a temporary reduced copy for smoke tests; do not
 modify the checked-in test just to shorten it.
 
-For one-off cases, use the configured standalone compiler:
-`./mechsyscc case.cu` from the repository root (or the equivalent `mechsyscc`
-in the current installation).
+For one-off cases, use the configured standalone compiler `./mechsyscc` from
+the repository root (or the equivalent `mechsyscc` in the current installation)
+on the separate `.cu` source.
 
 ## FLBM / GPU fluid code facts
 
@@ -127,8 +127,10 @@ in the current installation).
 - Both active paths report the raw second moment `u = sum_k f_k c_k/rho`; the
   `+0.5*dt*BForce` velocity belongs to the unused `StreamEFS_SRT`. Do not apply
   a blind half-force correction.
-- Keep one-off FLBM cases outside the checkout; do not add them to `tflbm/`
-  unless they belong in the library test suite.
+- Cite examples only by checked-in paths under `tdem/`, `tlbmdem/`, `tflbm/`,
+  `tlbmmpm/`, `tmpm/`, or `tlbm/`; do not cite external, removed, or
+  hypothetical files. Keep one-off FLBM cases outside the checkout; do not add
+  them to `tflbm/` unless they belong in the library test suite.
 
 ## Reporting
 

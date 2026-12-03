@@ -82,10 +82,12 @@ make -j8 tlbmmpm_cu_01 tlbmmpm_cu_02
 
 Large tests are integration checks. For a smoke run, copy the source outside
 the checkout and reduce the grid/`Tf`; do not modify the checked-in test just to
-make it fast.
-`/home/sergio/mechsys/mechsyscc --cpu case.cu` fails: the C++ driver does not
+make it fast. Cite examples only by checked-in paths under `tdem/`,
+`tlbmdem/`, `tflbm/`, `tlbmmpm/`, `tmpm/`, or `tlbm/`; do not cite external,
+removed, or hypothetical files.
+Running `mechsyscc --cpu` on a `.cu` source fails: the C++ driver does not
 know the `.cu` extension and hands the file to the linker
-(`file format not recognized`).  Copy the source to a `.cpp` name first, or add
+(`file format not recognized`). Copy the source to a `.cpp` name first, or add
 `-- -x c++`; the CUDA path is the normal one for `.cu`.
 
 ## FLBM / GPU fluid code facts
@@ -106,11 +108,30 @@ know the `.cu` extension and hands the file to the linker
 - Both active CPU and GPU paths report the raw second moment,
   `u = sum_k f_k c_k / rho`. `StreamEFS_SRT` has a different convention and is
   not the path used by `Solve`; do not apply a blind half-force correction.
+- The `Domain` constructors allocate `G`, `Gs`, `Rhoref` and `Psi` with `new
+  double[Nl]` and never write values. A Navier-Stokes driver must set
+  `dom.G[0]`/`dom.Gs[0]` (0 = no intermolecular force) before `Solve`; a stale
+  non-zero `G[0]` silently enables `cudaApplyForcesSC`/`ApplyForcesSC` on top of
+  the body force. Fresh heap can read back as 0, so never treat the observed
+  value as an initialized default.
+- `Solve` initialises `tout = Time` and writes the output block only when
+  `Time >= tout` and `Time < Tf`, so `dtOut >= Tf` yields exactly one frame
+  (`*_0000`) and a one-line diagnostics file. Drivers must require `dtOut < Tf`.
+- `cudaCollideSC` (and `CollideSC`) set
+  `tau = 0.5*(tau0 + sqrt(tau0^2 + 6*Q*Sc/rho))` with the constructor default
+  `Sc = 0.17`, so the library default is **not** laminar BGK. A driver that
+  wants BGK must assign `dom.Sc = 0` explicitly; at Sc=0 the Smagorinsky term
+  vanishes identically and `tau == tau0`.
+- Streaming is periodic on all three axes on both paths (`StreamSC` uses
+  `(i + C + Ndim) % Ndim`, `cudaFusedStreamMacro` wraps with one conditional per
+  axis). A fully periodic closure cell needs no boundary kernel; inlets, outlets
+  and walls must all come from the `Setup` callback.
+- `WriteXDMF` writes `Gamma` as the raw `IsSolid ? 1 : 0` mask (no smooth volume
+  fraction) and `Density_0` is 0 inside solid cells.
 - No adaptive block-size controller exists. Do not add or assume
   `AdaptiveNthread`/`AdaptNthread*` fields.
-- One-off cases should be compiled outside the checkout with
-  `/home/sergio/mechsys/mechsyscc case.cu`; do not add them to `tflbm/` unless
-  they belong in the library test suite.
+- One-off cases should be compiled outside the checkout with `mechsyscc`; do
+  not add them to `tflbm/` unless they belong in the library test suite.
 
 ## MPM / LBMMPM code facts
 
@@ -202,8 +223,8 @@ for k in b:
   size. Re-check occupancy after register/layout changes.
 - Performance findings belong in the conversation or a user-requested report,
   **not** in agent memory. Record only the code change and its invariant.
-- For CPU Voronoi exactness use `benchmarks/cpu_voronoi/tper_small.inp`; build
-  with the normal test targets.
+- For CPU Voronoi exactness derive the reduced input from `tdem/tper.inp`
+  (set `ptype=voronoi` and the box); build with the normal test targets.
 
 ## Preferred working style
 

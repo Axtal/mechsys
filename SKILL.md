@@ -97,7 +97,7 @@ From the repository root:
 cd tdem
 make -j8 test_periodic
 make -j8 test_cu_01 test_cu_02 test_cu_03 test_cu_04
-./test_periodic ../benchmarks/cpu_voronoi/tper_small 8
+./test_periodic tper 8
 
 cd ../tlbmdem
 make -j8 tlbmdem01 tlbmdem02
@@ -109,9 +109,9 @@ make -j8 tlbmdem_cu_01
 `./test_cu_03 1 0.05 128`. Use a temporary reduced copy for smoke tests; do not
 modify the checked-in test just to shorten it.
 
-For one-off cases, use the configured standalone compiler:
-`./mechsyscc case.cu` from the repository root (or the equivalent `mechsyscc`
-in the current installation).
+For one-off cases, use the configured standalone compiler `./mechsyscc` from
+the repository root (or the equivalent `mechsyscc` in the current installation)
+on the separate `.cu` source.
 
 ## FLBM / GPU fluid code facts
 
@@ -122,13 +122,27 @@ in the current installation).
   before collision; setting the host array once is not enough.
 - `dom.Nthread` controls the CUDA block size. The `Nproc` argument of
   `Domain::Solve` affects host packing/transfers on the GPU path.
+- Constructors allocate `G`/`Gs`/`Rhoref`/`Psi` and never initialize them, so a
+  Navier-Stokes driver must set `dom.G[0]`/`dom.Gs[0]` (0 = no multiphase force)
+  before `Solve`. `Solve` writes output only while `Time < Tf` starting from
+  `tout = Time`, so `dtOut >= Tf` produces a single frame; require `dtOut < Tf`.
 - A custom kernel launched from `Setup` must use `dom.Nthread` for both block
   size and grid, with ceiling division; do not hard-code 256.
 - Both active paths report the raw second moment `u = sum_k f_k c_k/rho`; the
   `+0.5*dt*BForce` velocity belongs to the unused `StreamEFS_SRT`. Do not apply
   a blind half-force correction.
-- Keep one-off FLBM cases outside the checkout; do not add them to `tflbm/`
-  unless they belong in the library test suite.
+- The collide kernels set `tau = 0.5*(tau0 + sqrt(tau0^2 + 6*Q*Sc/rho))` with
+  constructor default `Sc = 0.17`, so the default is **not** laminar BGK; a BGK
+  driver must set `dom.Sc = 0` explicitly.
+- Streaming is periodic on all three axes on both the CPU (`StreamSC`) and GPU
+  (`cudaFusedStreamMacro`) paths, so a fully periodic closure cell needs no
+  boundary kernel; inlets/outlets/walls must come from the `Setup` callback.
+- `WriteXDMF` writes `Gamma` as the raw `IsSolid ? 1 : 0` mask (not a smooth
+  volume fraction) and `Density_0` is 0 inside solid cells.
+- Cite examples only by checked-in paths under `tdem/`, `tlbmdem/`, `tflbm/`,
+  `tlbmmpm/`, `tmpm/`, or `tlbm/`; do not cite external, removed, or
+  hypothetical files. Keep one-off FLBM cases outside the checkout; do not add
+  them to `tflbm/` unless they belong in the library test suite.
 
 ## Reporting
 

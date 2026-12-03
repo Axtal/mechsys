@@ -29,7 +29,10 @@ Repository root:
 ├── lib/                    # actual headers, also reachable as ./mechsys -> lib/
 ├── tdem/                   # DEM tests, including the CUDA tests
 ├── tlbmdem/                # LBM-DEM tests, CPU and CUDA
-├── benchmarks/             # reduced benchmark inputs and measurement data
+├── tflbm/                  # FLBM tests, CPU and GPU
+├── tlbm/                   # LBM tests
+├── tlbmmpm/                # LBM-MPM tests
+├── tmpm/                   # MPM tests, CPU and GPU
 ├── CMakeLists.txt          # configured build
 ├── Makefile                # configured top-level Makefile
 ├── CUDA_OPTIMIZATION_CHANGES.md
@@ -87,7 +90,7 @@ usual CMake targets.
 
 ```bash
 cd /home/sergio/mechsys/tdem
-./test_periodic /home/sergio/mechsys/benchmarks/cpu_voronoi/tper_small 8
+./test_periodic tper 8
 ```
 
 `test_cu_03` takes `Nproc`, `Alpha` (Verlet distance), and `Nthread`:
@@ -171,8 +174,8 @@ The default contact kernels are the pre-existing ones **verbatim**: an
 unmodified position-Verlet run must stay bit-identical to the pre-change
 library. Verified on this tree: `tdem/test_cu_04` reports
 `0 / 0.00914244 / 0.00244635` with and without the new options, and the coupled
-Stokes case (`stokes_main.cu 1 256 0 0`) writes a `cur_stokes_force.res`
-byte-identical to the pre-change build. The energy-track kernels therefore only
+coupled Stokes test (`tlbmdem_cu_02`) writes a `<key>_force.res` byte-identical
+to the pre-change build. The energy-track kernels therefore only
 add recording; they do not change the contact law.
 
 **Trap:** in `tdem/test_cu_04` the phase-2 wall prescription (`MoveTopPar`) is
@@ -359,11 +362,11 @@ has three HDF5 writers -- `WriteXDMF`, `WriteXDMF_DEM` and the restart `Save`
 name already exists` trace per frame per layer and kept going: the files were
 complete, the errors were failed duplicate creates. It shows up in any two-layer
 case (`tlbmdem_cu_04` has `nu(2)`, layers 0/1 with different densities;
-`tclbm03`; the `tlbmdem_cu_02` layers), with either integrator, and is not a
+`tflbm/tclbm03`; the `tlbmdem_cu_02` layers), with either integrator, and is not a
 velocity-Verlet problem. The three writers now guard those datasets with
 `if (j==0)`, so one set is written per file. Verified: the reduced two-layer
 coupled case went from 600 error lines to 0 over 200 frames, the real
-`tlbmdem_cu_04 24 256 1 1` produces 0, and `tclbm03` (which exercises `Save` as
+`tlbmdem_cu_04 24 256 1 1` produces 0, and `tflbm/tclbm03` (which exercises `Save` as
 well) writes `F_0/F_1/Ncell/Nx/Ny/Nz/Solid_0/...` with 0 errors.
 
 Two post-processing facts about those frames.  `Rho`/`Density_0` are only
@@ -456,8 +459,8 @@ without re-verifying at `Nproc=1`.
 ### 3.5 CPU benchmark baseline
 
 Reduced input: 480 Voronoi particles, `L=10`, `n=10`, `T0=Tf=0.01`,
-`dt=5e-5`, 400 total steps. Stored at
-`benchmarks/cpu_voronoi/tper_small.inp`.
+`dt=5e-5`, 400 total steps. Derive it from the checked-in `tdem/tper.inp` by
+changing `ptype` and the box as described in section 7.
 
 Measured on this machine:
 
@@ -789,308 +792,21 @@ LBM-DEM tests are large. Build them and use a reduced temporary copy for smoke
 tests. A reduced 41×21×21 LBM grid with `Tf=100` completed 6,250 iterations in
 verification.
 
-### 5.1 GPU FLBM porous-medium case
+### 5.1 FLBM examples in this checkout
 
-A standalone 2D D2Q9 GPU case for body-force-driven flow through a random
-porous medium lives outside the checkout, so it is not a CMake target:
-
-```text
-/home/sergio/tflbm10_porous/tclbm10.cu   (plus Makefile, README, results)
-```
-
-**Note (2026-11-17):** `/home/sergio/tflbm10_porous/` no longer exists on this
-machine (nor `permeability_sweep/`, `validation/`, `solute_source/`); the
-numbers below are kept as measurements, but there is no source tree to rerun.
-The reproducible plane-Poiseuille validation now lives in
-`/home/sergio/tflbm_poiseuille/` (section 5.1.1).
-
-Build and run it with the configured standalone compiler:
+The FLBM example programs are checked in under `tflbm/`. Build a target from
+that directory and run it with its own arguments, for example:
 
 ```bash
-cd /home/sergio/tflbm10_porous
-/home/sergio/mechsys/mechsyscc -o tclbm10 tclbm10.cu
-./tclbm10 [nx] [ny] [porosity] [fx] [nsteps] [seed] [Nthread]
-./tclbm10 512 256 0.90 1.0e-4 20000 12345 256
+cd /home/sergio/mechsys/tflbm
+make -j8 tclbm01
+./tclbm01
 ```
 
-It flags `round((1-porosity)*nx*ny)` random nodes as solid and drives the fluid
-with a constant `+x` body force. The GPU streaming pass resets `BForce` to zero,
-so the constant force is written back on the device by the `Setup` callback
-before every collision; it cannot be set only once on the host. The case prints
-the raw second-moment velocity and a `K = nu*<ux>/fx` estimate, with the
-`0.5*dt*fx` half-force variant used by the CPU path for comparison.
-
-Measured on the RTX A6000 (double precision, 512×256×1, 20,000 steps,
-`Nthread=256`): solver 5.37 s, total wall 5.64 s, realised porosity 0.900002,
-steady `<ux>_fluid = 6.677e-4`, `<ux>_Darcy = 6.009e-4`, `K = 1.08` lattice
-units (raw second moment 1.00). Two identical 128×64 runs produced identical
-`.res` time series (no atomics in this path), and `K` changes by less than
-0.02% over `fx = 1e-5 … 1e-3`, confirming the Darcy regime.
-
-The velocity convention for those numbers: **both** active paths report the raw
-second moment `u = sum_k f_k c_k / rho` (`StreamSC` on the CPU, the fused
-stream kernel on the GPU). The `+0.5*dt*BForce` term only exists in
-`StreamEFS_SRT`, which `Solve` does not call, so the "CPU path adds the
-half-force velocity" statement of earlier revisions was wrong (verified
-2026-11-17 against the CPU and GPU Poiseuille profiles, which agree to
-`1.4e-16`). Any half-force correction must therefore be *measured*, not assumed:
-in a forced channel the raw profile is the analytical parabola minus a constant
-slip, see 5.1.1. The porous `K` values above were derived with the old
-"`u_raw + 0.5*dt*fx*phi`" reading and are about `0.5*nu*phi` high in `K`; treat
-them as relative/ordering data, not as absolute validated permeabilities.
-
-A permeability sweep over `phi = 0.50 … 0.85` (512×512, 3 seeds, `fx=1e-3`,
-20,000 steps) is in `/home/sergio/tflbm10_porous/permeability_sweep/`; every
-case has its own folder with `.res`, `.h5`, and `.xmf`. Because the solid phase
-is random site percolation, the fluid does not span the domain below
-`phi_c ≈ 0.593`, where `K = 0`; the percolating values are `K(0.60)=0.0422`,
-`K(0.65)=0.0709`, `K(0.70)=0.1163`, `K(0.75)=0.1889`, `K(0.80)=0.3121`, and
-`K(0.85)=0.5441`. A 1024×1024 check changes `K` by less than 1% at
-`phi=0.60/0.65`.
-
-### 5.1.1 Reproducible plane-Poiseuille validation
-
-`/home/sergio/tflbm_poiseuille/` (`poiseuille.cu`, `analyze.py`, `summary.py`,
-`plot.py`, `profile_table.py`, `README.md`, `results.md`, four PNGs). Same
-recipe as the porous case: D2Q9, `nx x (H+2*nsolid)`, `IsSolid` walls, constant
-`+x` force rewritten into `BForce` (device `pBForce`) by `Setup` every step,
-`Dom.Sc = 0` so the Smagorinsky term does not change `tau`, `fx = 8 nu u_max/H^2`
-with `u_max ~ 0.01`, `Tf = 40 H^2` (the viscous time is `H^2/nu`).
-
-```bash
-cd /home/sergio/tflbm_poiseuille
-/home/sergio/mechsys/mechsyscc poiseuille.cu -o poiseuille_gpu
-./poiseuille_gpu 32 8 0.01 0.16666666666666666 256 40 1
-python3 profile_table.py data/H032_nu0.166667
-```
-
-Walls are at `y = 0.5` and `y = H+0.5` (half-way bounce-back, `H` = number of
-fluid rows, not `H+1`; `nsolid=1/3/6` gives bit-identical profiles), and the
-exact permeability is `H^2/12`. Measured on the RTX A6000 (`Nthread=256`,
-double, `nx=8`), `nu=1/6` (`tau=1`):
-
-| `H` | steps | L2 rel. | max rel. | `nu_fit` | `K_raw` | `K/H^2*12 - 1` | wall |
-|--:|--:|--:|--:|--:|--:|--:|--:|
-| 8 | 2,560 | 7.131e-3 | 5.291e-3 | 0.1666667 | 5.333333 | -1.3e-14 | 0.31 s |
-| 16 | 10,240 | 1.783e-3 | 1.307e-3 | 0.1666667 | 21.333333 | -5.0e-15 | 0.45 s |
-| 32 | 40,960 | 4.457e-4 | 3.258e-4 | 0.1666667 | 85.333333 | +4.5e-13 | 1.80 s |
-| 64 | 163,840 | 1.114e-4 | 8.140e-5 | 0.1666667 | 341.333333 | +3.1e-12 | 6.3 s |
-| 128 | 655,360 | 2.786e-5 | 2.035e-5 | 0.1666667 | 1365.333333 | +1.4e-11 | 24.6 s |
-
-The steady profile is **exactly parabolic in the cell index** (quadratic fit
-residual `1e-13`) with the input viscosity and a *uniform* offset, i.e. a
-spurious wall slip:
-
-```text
-u_raw(y) = a/(2 nu) (y-y_w)(y_t-y) - c(tau) a ,   a = fx/rho,
-c(tau)   = 1/(8 nu) - 6 nu + 1/2          (dx = dt = 1, raw second moment)
-```
-
-`c` fits 23 independent runs to four digits, is independent of `H` (checked
-`H=32` vs `H=64`), linear in `fx`, independent of the initial condition (rest,
-analytical parabola, plug flow give the same fixed point to `1e-17`), and
-identical on CPU and GPU (`1.4e-16`, round-off from `NonEq/tau` vs
-`NonEq*itau`); repeated GPU runs are bit-identical. It vanishes at
-`nu = 0.1919` (`tau = 1.0757`), which is why the pointwise error is smallest
-near `tau = 1.1`. Consequences:
-
-- the pointwise error is *only* that constant, so it is second order in the
-  grid: `u_slip/u_max = (1-48 nu^2+4 nu)/H^2`;
-- at `tau=1` the cell-averaged bulk velocity gives `K_raw = H^2/12` to `1e-11`
-  with **no** correction (the slip happens to cancel the `dx^2/12` sampling
-  bias of the cell average), and `|dK/K| <= 1.1e-3` for `0.56 <= tau <= 1.1`
-  at `H=32`, four times smaller at `H=64`;
-- the naive half-force velocity `u_raw + 0.5 a dt` is *not* the right
-  correction: it makes the `tau=1` bulk error `+0.098%` instead of `0` and only
-  halves the pointwise error at `tau=0.65`.
-
-Controls: doubling `fx` doubles the profile exactly; `nx=32` instead of `8` is
-identical; `nsolid=1/3/6` identical; CPU `StreamSC` and the GPU kernel agree to
-round-off. Scale the force with `H^2` to keep `u_max ~ 0.01`; high-Mach runs
-are invalid (the old `H=128`, `fx=1e-4`, `u_max ~ 1.23` case).
-
-
-### 5.1.2 Random porous media: permeability sweep (validated)
-
-`/home/sergio/tflbm_porous/` (`porous.cu`, `run_sweep.sh`,
-`run_size_study.sh`, `validate_slabs.sh`, `analyze_porous.py`,
-`plot_porous.py`, `README.md`, figures, `permeability.csv`). Fully periodic
-`N x N` box, `round((1-phi)N^2)` cells tagged solid from a reproducible
-`xorshift64*` stream seeded with `seed`, constant `+x` force re-written into
-`BForce`/`pBForce` by `Setup` every step, `Sc=0`, `fx=5e-5`, `Tf=20000`.
-
-```bash
-cd /home/sergio/tflbm_porous
-/home/sergio/mechsys/mechsyscc porous.cu -o porous_gpu
-./porous_gpu 256 0.70 12345 5e-5 0.16666666666666666 256 20000
-N=512 ./run_sweep.sh          # phi=0.50..0.90, 3 seeds, ~9.5 s per 512^2 run
-./validate_slabs.sh           # exact-channel validation
-python3 analyze_porous.py --csv && python3 plot_porous.py
-```
-
-`K = nu <u>_Darcy/a`, `<u>_Darcy = (1/N^2) sum_all u_x`, `u_x` = raw second
-moment. **Convention settled:** periodic straight channels (solid row every
-`SLABS` rows, gap `H=SLABS-1`) give `K=phi*H^2/12` exactly with the raw moment
-(rel. error `1e-13` for `H=3/7/15`), while `K+0.5*nu*phi` is high by exactly
-`0.5*nu*phi`. So the raw moment is the physical velocity and the older
-`u+0.5*dt*fx` numbers (including the `tflbm10_porous` sweep: `K(0.90)=1.08`,
-`K(0.70)=0.1163`, `K(0.60)=0.0422`) are that variant; subtract `0.5*nu*phi`
-to compare (`K(0.90)=1.00`, `K(0.70)=0.0581`, `K(0.60)=-0.0077`).
-
-Measured (`N=512`, 3 seeds, mean `+-` half-range): `phi=0.50 -2.93e-2`,
-`0.55 -2.21e-2`, `0.60 -7.65e-3`, `0.65 +1.74e-2`, `0.70 +5.81e-2`,
-`0.75 +1.27e-1`, `0.80 +2.47e-1`, `0.85 +4.76e-1`, `0.90 +9.99e-1`. The
-seed spread is `<1%`. `K` is independent of `N=128..1024` at `phi=0.60/0.90`
-(the staircase error is below the scatter).
-
-**Accuracy floor:** below `phi_c=0.5927` the 4-connected fluid is disconnected
-(largest cluster `<2%`) but the D2Q9 diagonal links still transport mass
-through corner contacts (8-connected: one cluster, 98%), so the averaged `K` is
-`-0.02..-0.03` instead of `0`, independent of `fx`, `nu` and `N`. Treat
-`|K| <~ 0.03` as unresolved; `phi >= 0.70` is reliable. Do not fit a
-near-threshold critical exponent with this data. For a physically cleaner
-medium use a 4-connected solid mask (no diagonal-only contacts) or a finer
-grid, and normalise by the percolating cluster only.
-
-### 5.2 GPU FLBM advection-diffusion point source
-
-A two-layer D2Q9 GPU case for a passive solute in the same random porous medium
-is in `/home/sergio/tflbm10_porous/solute_source/`:
-
-```text
-solute_source.cu   Makefile   plot_solute.py   README.md
-production_phi_0.70/
-```
-
-The domain uses `Array<double> nu = {1/6, D}` and
-`FLBM::Domain(..., AdvectionDiffusion)`: layer 0 is the fluid (density and
-velocity), layer 1 is the solute concentration. The medium is the same random
-site-percolation medium as `permeability_sweep/phi_0.70/seed_12345`.
-
-Two details are non-obvious:
-
-1. **Solute advection velocity.** The AD collision forms
-   `u_adv = u_raw + dt*Tau[1]/rho*BForce[1]`, while the physical fluid velocity
-   is `u_phys = u_raw + 0.5*dt*fx/rho`. Set
-   `BForce[1] = 0.5*fx/Tau[1]` on every fluid node in the device `Setup`
-   callback. With `BForce[1] = 0`, the solute advects with the raw GPU moment,
-   slower by `0.5*fx/rho`; at `fx=1e-2` this is comparable to the Darcy
-   velocity.
-2. **Source injection.** A source must add `dC` to both the layer-1
-   populations and `Rho[1]`; the AD collision reads the previous macroscopic
-   concentration before colliding. The production case uses a 9x9 Gaussian
-   stencil (`sigma=2`) over fluid nodes, normalised so the total source is
-   `S` per step. A single-node source is much sharper and can drive the
-   entropic limiter negative.
-
-The entropic limiter in `lib/flbm/lbm.cuh` (`cudaCollideAD`) was guarded in
-this working tree. Without the guard, a negative population coinciding with
-`F == Feq` makes `tau*F/(F-Feq)` equal `-inf`, then `alpha*(F-Feq)` becomes
-`-inf*0 = NaN`; at 512x512 the zero-concentration far field eventually turns
-NaN. The guard only applies the limiter ratio for `denom > 0` and `temp > 0`,
-clamps negative layer-1 populations when the limiter cannot fix them, and
-clamps any remaining negative layer-1 population after the two iterations.
-The fluid layer is not post-clamped. Total solute mass is conserved after the
-fix.
-
-Production run: 512x512, `phi=0.70`, seed 12345, `fx=1e-2`, `D=0.02`,
-`S=1e-4` per step, source on at `t=20,000`, 60,000 steps, `Nthread=256`.
-Wall time 67.37 s (solve 66.67 s) on the RTX A6000. The source is placed on a
-fast path near `(56,203)` with local `ux=0.0614`. At `t=60,000`,
-`mass_total=4.0000`, `mass_fluid=3.4332`, `Cmax=1.089e-3`, centroid
-`(219.1,198.3)`, and `var_x=9579`, `var_y=616`. The plume is channelised and
-reaches the periodic right boundary between 55k and 60k; the 55k snapshot is
-the last unwrapped field. `mass_fluid` (pore sum) is about 14% below
-`mass_total` because the static bounce-back populations on solid nodes retain
-part of the scalar; the total is the conserved quantity and matches
-`S(t-t_on)`.
-
-Outputs are `solute_source.res` (time, mass_fluid, mass_total, Cmax, centroid,
-variance, source velocity) and `solute_XXXX.xmf/.h5` snapshots. HDF5 datasets
-are `Density` (fluid), `Concentration` (solute), `Velocity_0`, `Velocity_1`,
-and `Gamma`. `Domain::WriteXDMF` writes `Nx/Ny/Nz` inside the layer loop, so
-`Nl=2` emits harmless "name already exists" HDF5 diagnostics; the case
-silences them with `H5Eset_auto(H5E_DEFAULT, NULL, NULL)`.
-
-Build and reproduce:
-
-```bash
-cd /home/sergio/tflbm10_porous/solute_source
-make
-make run          # ~67 s on RTX A6000
-make plot
-```
-
-
-### 5.3 GPU FLBM: channel flow past an obstacle (triangle or rectangular box)
-
-A standalone case for flow past a single obstacle in a plane channel at a small
-Reynolds number is in `/home/sergio/tflbm_triangle/` (`tclbm_obstacle.cu`,
-`animate.py`, `README.md`, the frames and the `.res`).  One binary runs both
-shapes:
-
-```bash
-cd /home/sergio/tflbm_triangle
-/home/sergio/mechsys/mechsyscc -o tclbm_obstacle tclbm_obstacle.cu
-# rectangular box: 84 frames over the startup transient
-./tclbm_obstacle --shape=rect --Lx=60 --Tf=25000 --dtOut=300 --render=1 --prefix=tclbm_rect
-# triangle, converged field
-./tclbm_obstacle --shape=tri --Tf=60000.5 --dtOut=60000 --render=1 --prefix=steady
-python3 animate.py gif tclbm_rect --shape=rect --Lx=60 --dtout=300 --out tclbm_rect.gif
-```
-
-Walls are rows 0 and `ny-1`; the inlet is a Zou-He parabolic velocity profile
-and the outlet a zero-gradient velocity condition, both adapted from
-`tflbm/tclbm01.cu`.  `u_mean = (2/3) u_max` and `Re = u_mean*D/nu`, with `D`
-the cross-stream extent of the obstacle (20.1% blockage at `ny=201`, `D=40`).
-`--D=0` removes the obstacle and gives a control run.  The masks use closed
-bounds, so `D=40` is 41 rows thick and `Lx=60` is 61 columns long; `ny` is odd
-so both shapes are exactly symmetric about row `j=100`.
-
-The easy trap is the wall geometry: with rows 0 and `ny-1` solid, the half-way
-bounce-back walls sit at `y=0.5` and `y=ny-1.5`, so the fluid rows are
-`1..ny-2`, the channel width is `L=ny-2` and the symmetry mirror is
-`j <-> ny-1-j`.  Using `L=ny-1` shifts the inlet profile by one row and makes
-the whole solution asymmetric even though grid and obstacle are symmetric; it
-showed up as a frozen ~2% asymmetry in `ux` that persisted downstream.  The
-no-obstacle control run is the quickest check: with the correct profile the
-parabolic solution is preserved with `max|uy| = 6e-6` (1e-4 of `u_max`, the
-symmetric residual of the Zou-He inlet; centreline `uy ~ 1e-16`) and the mirror
-asymmetry stays at `1e-13`.
-
-Measured at 640x201, `Nthread=256`, `Re=40` (bulk velocity 0.04, `nu=0.04`,
-`Tau=0.62`):
-
-- rectangular box 60x40: 80,000 steps in 19.7 s wall, 2501 solid nodes,
-  realized `Re=40.00`; steady and exactly symmetric wake (centreline probe
-  `uy ~ 1e-16`, asymmetry `1.3e-13 u_max`), `Lr/D = 1.88` with a peak reverse
-  velocity of `0.15 u_mean`.  `Lr/D` overshoots to 2.05 at `t ~ 8000` and
-  relaxes by `t ~ 20 000`; the side faces stay attached (`ux > 0` at `j=121`),
-  separation is at the trailing edge.  Doubling the resolution (`D=80`,
-  `Lx=120`, 1280x401, `nu=0.08`) gives `Lr/D = 1.81`, 3.7% below the coarse
-  value, and `Lr` is 74/75 cells at `u_max = 0.03/0.10`, so this shape is
-  grid- and Mach-converged too.
-- triangular box (apex upstream, base 40): 60,000 steps in 15.0 s wall, 726
-  solid nodes, steady symmetric wake with `Lr/D = 2.88` and a peak reverse
-  velocity of `0.36 u_mean`.  Grid convergence (D=80, 1280x401, `nu=0.08`)
-  gives `Lr/D = 2.86`, and `Lr` is 115 cells at `u_max = 0.03, 0.06, 0.10`
-  (same `Re`, `nu` scaled with `u_mean`), so the scalar is grid- and
-  Mach-converged.  `Lr/D` is 1.65 at Re=20, 3.75 at Re=60, 4.4 at Re=80 and
-  4.8 at Re=100 (20% blockage), and 4.4 at Re=40 with 10% blockage (`ny=401`).
-- neither obstacle sheds in this confined configuration: the symmetric steady
-  wake persists to `Re=100` for the triangle, so a Karman street cannot be
-  produced without unconfining the domain.
-- the generalised binary reproduces the earlier triangle-only binary bit for
-  bit (all HDF5 datasets of frame 79 at `t=19 750`), so `--shape` did not
-  change the numerics.
-
-`animate.py gif` reads the `Velocity_0`/`Gamma` frames (`x` fastest, three
-velocity components per node) and writes a two-panel speed/vorticity GIF with a
-fixed axes box (no layout jitter) and a figure height derived from the panel
-aspect, so `--xmax` crops stay equal-aspect.  There is no
-`ffmpeg`/`convert`/`gifsicle` on this machine; assemble GIFs with
-`PIL.Image.save(..., save_all=True)`.
-
+Do not invent external FLBM cases or add one-off drivers to `tflbm/`; keep
+them outside the checkout. The durable FLBM code rules (force write-back,
+`dom.Nthread`, `FLBM::FIDX`, raw second moment) are in `MEMORY.md` and
+`AGENTS.md`.
 
 ## 6. Accuracy verification procedure
 
@@ -1190,12 +906,11 @@ These caused real failures during optimization work.
   explicit type traits or per-container logic.
 - Warning policy: the only expected third-party warning is Blitz
   `tinymat.h(60): warning #191-D`. Keep MechSys sources warning-free.
-- **The `benchmarks/cpu_voronoi/` directory does not exist in this checkout**
-  (referenced by section 3.5 and by `SKILL.md`). To reproduce the reduced
-  exactness run, derive it from `tdem/tper.inp`: set `ptype = voronoi`,
-  `Lx=Ly=Lz=10`, `nx=ny=nz=10`, `T0=Tf=0.01` (400 steps at `dt=5e-5`). The
-  unmodified `tper.inp` is `sphereboxhcp` with `Tf=100`, so it exercises the
-  **sphere** contact path, not the polyhedral one.
+- To reproduce the reduced Voronoi exactness run, derive it from
+  `tdem/tper.inp`: set `ptype = voronoi`, `Lx=Ly=Lz=10`, `nx=ny=nz=10`,
+  `T0=Tf=0.01` (400 steps at `dt=5e-5`). The unmodified `tper.inp` is
+  `sphereboxhcp` with `Tf=100`, so it exercises the **sphere** contact path,
+  not the polyhedral one.
 - `test_periodic` writes both `<key>_a.hdf5`/`<key>_b.hdf5` (full state,
   one dataset per particle field) and `<key>_a.h5` / `<key>_a_0000.h5`
   (19 flat visualisation arrays). The `.hdf5` files carry ~15k–430k datasets;
@@ -1233,27 +948,11 @@ the linear case still crashes. Treat `MostlySpheres` as broken until
 
 ## 8. Current working-tree state
 
-As of 2026-11-03:
-
-- `HEAD` is `74407d4`, the merge of `maliaowave/mechsys` (`ad01691`) into
-  `0d9d696`. The pre-merge tip is preserved as branch
-  `backup/pre-mario-merge`; the fork is available as remote-tracking branch
-  `mario/main` (`git fetch ~/mario/mechsys main:refs/remotes/mario/main`).
-- The DEM/DEM-CUDA/FLBM optimization work described below is committed in the
-  commits up to `0d9d696`.  Uncommitted in the tracked working tree: the CPU
-  MPM optimization (`lib/mpm/Node.h`, `lib/mpm/shape_functions.h`,
-  `lib/mpm/Domain.h`), the new `MPM_OPTIMIZATION_CHANGES.md`, and the memory
-  documents (`AGENTS.md`, `MECHSYS_HANDBOOK.md`, `MEMORY.md`, `SKILL.md`,
-  `.agents/skills/mechsys/SKILL.md`).  Do not commit or push them unless asked.
-- Untracked build products: `tflbm/tclbm06..09`,
-  `tlbmdem/tlbmdem0[12]`, `tlbmdem/tlbmdem_cu_0[1-4]`,
-  `tlbmmpm/tlbmmpm01`, `tlbmmpm/tlbmmpm02`, `tlbmmpm/tlbmmpm_cu_0[12]`,
-  `tmpm/tmpm0[45]`, `tmpm/tmpm_cu_0[1-5]`, `MPM_OPTIMIZATION_CHANGES.md`,
-  `MECHSYS_CHANGES.txt` and the other MPM binaries from the build. They are
-  regenerable and must not be deleted without asking.
-- New untracked LBMMPM CUDA sources are `lib/lbmmpm/lbmmpm.cuh` and
-  `tlbmmpm/tlbmmpm_cu_01/02.cu`; keep them with the tracked changes until a
-  commit is requested.
+Always inspect `git status` and `git log -1`; do not rely on a recorded `HEAD`
+or staged list. The tracked working tree mixes committed library changes with
+uncommitted optimization and memory edits, and there are untracked build
+binaries under `tflbm/`, `tlbmdem/`, `tlbmmpm/`, and `tmpm/`. Treat those
+binaries as regenerable and do not delete them without permission.
 
 ## 9. MPM and tmpm
 
@@ -1308,8 +1007,7 @@ cd /home/sergio/mechsys/tlbmmpm && make -j8 tlbmmpm01 tlbmmpm02
 
 All of these are long. For a smoke test, copy the source outside the checkout,
 reduce `ndiv` / `num_particles_x` / `particles_per_diameter` and, except for
-`tmpm04`, `Tf`; compile the copy with
-`/home/sergio/mechsys/mechsyscc copy.cpp` (or `.cu`). `tmpm04` needs the
+`tmpm04`, `Tf`; compile the copy with `mechsyscc`. `tmpm04` needs the
 physical `tf = 200 s` to reach steady state (viscous diffusion time is about
 25 s at `h = 5 cm`), so reduce only `particles_per_diameter` there.
 
@@ -1339,10 +1037,7 @@ Halving the tip force (`Fb 0.10 -> 0.05`, both sources) halves the absolute
 deflection, `2.297e-3 -> 1.148e-3 m`, but not the relative error: the
 full-`Tf=5` GPU run gives `1.14806452e-3 m` versus analytical
 `9.75102376e-4 m`, ratio `1.1774` (the `Fb=0.1` ratio was `1.1780`).  The
-`y/Fb` profiles collapse, so force scaling is not an accuracy fix.  The
-baseline and half-force result files are
-[`tmpm01_Comparison_F01.res`](tmpm/tmpm01_Comparison_F01.res) and
-[`tmpm01_Comparison_F005.res`](tmpm/tmpm01_Comparison_F005.res).
+`y/Fb` profiles collapse, so force scaling is not an accuracy fix.
 
 CPDI body-mesh refinement with the current boundary-corner load (GPU,
 `Tf=5`, `Fb=0.05`, `beta=1`, `Nproc=1`).  `ResizeDomainMesh(...,1.0)` sets the
@@ -1645,7 +1340,7 @@ cases disagree on 145 and 176 `Gamma` cells respectively, and with the flag
 `Gamma` is bitwise identical in those tests.  For one-off builds use
 
 ```bash
-NVCC_PREPEND_FLAGS=--fmad=false /home/sergio/mechsys/mechsyscc case.cu
+NVCC_PREPEND_FLAGS=--fmad=false /home/sergio/mechsys/mechsyscc tlbmmpm/tlbmmpm_cu_01.cu
 ```
 
 Build the two checked-in CUDA drivers from the root-configured tree:
@@ -1746,7 +1441,6 @@ GPU `CD` as matching the CPU; the t01 deflection is the better mechanics check.
 | `MPM_OPTIMIZATION_CHANGES.md` | CPU MPM changes, exactness, benchmarks, dense-grid limit |
 | `CUDA_MPM_OPTIMIZATION_CHANGES.md` | CUDA MPM SoA/valid-list changes, phase profile, GPU benchmarks and 64-node limit |
 | `CUDA_LBMMPM_STRUCTURE.txt` | CUDA LBMMPM host/device data map, upload schedule, launch order, kernel responsibilities and extension checklist |
-| `benchmarks/cpu_voronoi/` | reproducible CPU Voronoi inputs |
 
 ## 11. Maintaining this knowledge
 

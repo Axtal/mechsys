@@ -48,8 +48,8 @@ The reduced input uses:
 
 `Solve(T0)` and `Solve(T0+Tf)` each advance 200 steps, so the run has 400
 integration steps. The final state and energy are written to the usual HDF5
-and XMF output files. The reduced and medium inputs are stored under
-`benchmarks/cpu_voronoi/`.
+and XMF output files. The reduced and medium inputs are derived from
+`tdem/tper.inp` by changing `ptype` and the box, as described below.
 
 The important point is that the reduced test still exercises the real Voronoi
 feature structure: edge-edge (`Lee`), vertex-face (`Lvf`), and face-vertex
