@@ -788,7 +788,7 @@ inline void Domain::Solve(double Tf, double dtOut, ptDFun_t ptSetup, ptDFun_t pt
         //The LBM dynamics
         LBMDOM.VelDen();
         LBMDOM.CollideMPM();
-        //LBMDOM.CollideMRT();
+        //LBMDOM.CollideMRTD3Q15();
         LBMDOM.StreamMPM();
 #endif
 

@@ -24,6 +24,402 @@
 //Mechsys
 #include <mechsys/linalg/matvec.h>
 
+// D2Q9 multiple-relaxation-time collision, shared by the CPU collide in
+// flbm/Domain.h (`Domain::CollideMP_MRTD2Q9`) and the CUDA kernel
+// `cudaCollideMP_MRTD2Q9` below, so that both backends evaluate exactly the
+// same arithmetic.  Every name in this block carries the D2Q9 suffix because
+// the matrices written out here are 9x9: there is a second MRT for the D3Q15
+// lattice with 15x15 matrices, and the two must not be confused.
+//
+// This file is included by Domain.h in every build: the arithmetic below is
+// host+device and always available, while everything after the USE_CUDA guard
+// is CUDA only.
+//
+// The moment matrix M has the rows (Lallemand-Luo ordering)
+//
+//   row 0 : density
+//   row 1 : energy
+//   row 2 : energy square
+//   row 3 : x momentum        4 : x energy flux
+//   row 5 : y momentum        6 : y energy flux
+//   row 7 : normal stress     8 : shear stress
+//
+// for the MechSys D2Q9 velocity set (LVELOCD2Q9)
+//
+//   k :  0       1       2       3        4       5       6       7        8
+//   C : (0,0)   (1,0)   (0,1)   (-1,0)   (0,-1)  (1,1)   (-1,1)  (-1,-1)  (1,-1)
+//
+// so that m = M f and f = Minv m.  Both products are written out explicitly
+// instead of using a stored 9x9 array: the same inlined code then runs on the
+// host and on the device with no constant-memory copy and no aliasing risk, and
+// the CPU and GPU paths cannot drift apart.
+//
+// The D3Q15 counterpart (`MRTForwardD3Q15` and friends, further down) follows
+// the same recipe on the 15x15 moment matrix, and the two collides are selected
+// per case
+// through `Domain::CollideMethod` (`MRTD2Q9` / `MRTD3Q15`) or through the
+// collide pointers.  Both are plain MRT: no entropic limiter.
+//
+// Forcing, shared by both schemes: the momentum rows are relaxed with s_j and
+// the source enters as (I - S/2) M F_src, so the source alone carries half of
+// dt F when s_j = 1 and all of it when s_j = 0.  The kernel below takes the
+// equilibrium velocity as the shared second moment, and the `velshift`
+// argument adds dt F/(2 rho) per layer on top of it — the half step of the
+// reference scheme's Eq. 11.  With (I - S/2) and that half step together the
+// momentum input is exactly dt F at s_j = 1; either half step alone (s_j = 0,
+// no shift) also gives dt F, but then the momentum moment is relaxed
+// differently.  `Domain::MRTVelShift` is the switch, off by default so a case
+// that never sets it keeps the source-only convention.
+//
+// The relaxation vector is
+//
+//   S = (s_rho, s_e, s_sai, s_j, s_q, s_j, s_q, s_nu, s_nu)
+//
+// with s_nu = 1/tau, and the collision is
+//
+//   f <- f - Minv [ S (M f - m_eq) - dt (I - S/2) (M F_src) - dt C_st ]
+//
+// which is the standard MRT scheme with Guo forcing (the (I - S/2) factor) plus
+// the two model-specific source terms of the pseudopotential MRT literature:
+// the improved-forcing term of Li et al. (in M F_src, moments 1 and 2) and the
+// surface-tension term C_st (moments 1, 2, 7 and 8).  Both are supplied by the
+// caller, which is what keeps this code free of any equation of state.
+#ifndef FLBM_HD
+#ifdef USE_CUDA
+#define FLBM_HD __host__ __device__
+#else
+#define FLBM_HD
+#endif
+#endif
+
+namespace FLBM
+{
+
+
+
+
+// Momentum-space transform, m = M f.
+FLBM_HD inline void MRTForwardD2Q9 (double const f[9], double m[9])
+{
+    double const d1 = f[1]-f[3];
+    double const d2 = f[2]-f[4];
+    double const s  = f[5]+f[6]+f[7]+f[8];
+    m[0] = f[0]+f[1]+f[2]+f[3]+f[4]+s;
+    m[1] = -4.0*f[0]-(f[1]+f[2]+f[3]+f[4])+2.0*s;
+    m[2] =  4.0*f[0]-2.0*(f[1]+f[2]+f[3]+f[4])+s;
+    m[3] = d1+f[5]-f[6]-f[7]+f[8];
+    m[4] = -2.0*d1+f[5]-f[6]-f[7]+f[8];
+    m[5] = d2+f[5]+f[6]-f[7]-f[8];
+    m[6] = -2.0*d2+f[5]+f[6]-f[7]-f[8];
+    m[7] = f[1]-f[2]+f[3]-f[4];
+    m[8] = f[5]-f[6]+f[7]-f[8];
+}
+
+// Inverse transform, f = Minv m.  Every entry of Minv is a small rational, so
+// it is written as such instead of as a decimal constant.
+FLBM_HD inline void MRTInverseD2Q9 (double const m[9], double f[9])
+{
+    double const o9   = m[0]/9.0;
+    double const p1_2 = m[1]*(1.0/36.0);
+    double const p2_2 = m[2]*(1.0/18.0);
+    double const p3_6 = m[3]*(1.0/ 6.0);
+    double const p4_6 = m[4]*(1.0/ 6.0);
+    double const p5_6 = m[5]*(1.0/ 6.0);
+    double const p6_6 = m[6]*(1.0/ 6.0);
+    double const p7_4 = m[7]*0.25;
+    double const p8_4 = m[8]*0.25;
+    f[0] = o9-(m[1]-m[2])/9.0;
+    f[1] = o9-p1_2-p2_2+p3_6-p4_6+p7_4;
+    f[2] = o9-p1_2-p2_2+p5_6-p6_6-p7_4;
+    f[3] = o9-p1_2-p2_2-p3_6+p4_6+p7_4;
+    f[4] = o9-p1_2-p2_2-p5_6+p6_6-p7_4;
+    f[5] = o9+m[1]*(1.0/18.0)+m[2]*(1.0/36.0)+p3_6+m[4]*(1.0/12.0)+p5_6+m[6]*(1.0/12.0)+p8_4;
+    f[6] = o9+m[1]*(1.0/18.0)+m[2]*(1.0/36.0)-p3_6-m[4]*(1.0/12.0)+p5_6+m[6]*(1.0/12.0)-p8_4;
+    f[7] = o9+m[1]*(1.0/18.0)+m[2]*(1.0/36.0)-p3_6-m[4]*(1.0/12.0)-p5_6-m[6]*(1.0/12.0)+p8_4;
+    f[8] = o9+m[1]*(1.0/18.0)+m[2]*(1.0/36.0)+p3_6+m[4]*(1.0/12.0)-p5_6-m[6]*(1.0/12.0)-p8_4;
+}
+
+// Equilibrium moments for density rho and velocity (ux,uy).
+FLBM_HD inline void MRTEquilibriumD2Q9 (double const rho, double const ux, double const uy, double meq[9])
+{
+    double const uu = ux*ux+uy*uy;
+    meq[0] = rho;
+    meq[1] = rho*(-2.0+3.0*uu);
+    meq[2] = rho*( 1.0-3.0*uu);
+    meq[3] = rho*ux;
+    meq[4] = -rho*ux;
+    meq[5] = rho*uy;
+    meq[6] = -rho*uy;
+    meq[7] = rho*(ux*ux-uy*uy);
+    meq[8] = rho*ux*uy;
+}
+
+// One-cell MRT collision.  `f` are the populations of one component, `rho` and
+// (ux,uy) its macroscopic state, (Fx,Fy) the total force acting on it, `dt` the
+// time step, `enrich1`/`enrich2` the improved-forcing source for moments 1 and
+// 2 (0 switches it off) and `cst` an extra source per moment (0 switches it
+// off).  The result is written to `fn` as the *change* to subtract:
+//
+//     f_new[k] = f[k] - fn[k]
+FLBM_HD inline void MRTCollideD2Q9
+(
+    double const f[9],
+    double const rho, double const ux, double const uy,
+    double const Fx,  double const Fy,
+    double const dt,
+    double const s_rho, double const s_e, double const s_sai,
+    double const s_j,   double const s_q, double const s_v,
+    double const * frc,
+    double const * src,
+    double       fn[9]
+)
+{
+    double Sr[9], mf[9], meq[9], Mf[9], ms[9];
+    Sr[0] = s_rho;
+    Sr[1] = s_e;
+    Sr[2] = s_sai;
+    Sr[3] = s_j;
+    Sr[4] = s_q;
+    Sr[5] = s_j;
+    Sr[6] = s_q;
+    Sr[7] = s_v;
+    Sr[8] = s_v;
+
+    MRTForwardD2Q9(f,mf);
+    MRTEquilibriumD2Q9(rho,ux,uy,meq);
+
+    // Guo forcing in moment space
+    double const uF = ux*Fx+uy*Fy;
+    Mf[0] = 0.0;
+    Mf[1] =  6.0*uF;
+    Mf[2] = -6.0*uF;
+    Mf[3] =  Fx;
+    Mf[4] = -Fx;
+    Mf[5] =  Fy;
+    Mf[6] = -Fy;
+    Mf[7] =  2.0*(ux*Fx-uy*Fy);
+    Mf[8] =  ux*Fy+uy*Fx;
+
+    // Two optional caller arrays, both NULL for the plain MRT operator:
+    //
+    //   frc[k]  extra force moments.  They join Mf inside the (I - S/2) factor,
+    //           which is where the reference scheme puts a forcing correction,
+    //           so the caller writes the moment itself and not a rate: the
+    //           relaxation factor is this routine's business.
+    //   src[k]  extra source moments outside that factor, integrated exactly as
+    //           the caller writes them.  Here the caller does own whatever
+    //           relaxation factor its own scheme wants.
+    for (size_t k=0;k<9;++k)
+        ms[k] = Sr[k]*(mf[k]-meq[k])
+              - dt*(1.0-0.5*Sr[k])*Mf[k]
+              - dt*(1.0-0.5*Sr[k])*((frc!=NULL)?frc[k]:0.0)
+              - dt*((src!=NULL)?src[k]:0.0);
+
+    MRTInverseD2Q9(ms,fn);
+}
+
+
+// ---------------------------------------------------------------------------
+// D3Q15
+// ---------------------------------------------------------------------------
+// The same construction on the 15x15 moment matrix; the transforms below are
+// its exact rational rows, and the library keeps no matrix itself (the
+// reference table lives in the test, tflbm/tclbm10.cu).  Its rows are
+//
+//   m = (rho, e, e2, jx, qx, jy, qy, jz, qz, Nxx, Nyy-Nzz, Pxy, Pyz, Pxz, Txyz)
+//
+// with Nxx = 3 c_x^2 - |c|^2, Nyy-Nzz = c_y^2 - c_z^2 and Txyz = c_x c_y c_z.
+// The relaxation vector is
+//
+//   S = (s_rho, s_e, s_sai, s_j, s_q, s_j, s_q, s_j, s_q, s_nu x5, s_pi)
+//
+// with the five stress rows sharing s_nu = 1/tau and Txyz relaxing at s_pi.
+// The collision is the same expression as D2Q9 above,
+//
+//   f <- f - Minv [ S (M f - m_eq) - dt (I - S/2) (M F_src) ]
+//
+// with the Guo source F_src_k = W_k [3 (c_k-u).F + 9 (c_k.u)(c_k.F)], and then
+//
+//   f_new[k] = f[k] - fn[k]
+//
+// like the D2Q9 collide.  It carries no entropic limiter and none of the
+// pseudopotential source terms: this is the plain D3Q15 MRT collide, and it is
+// the only MRT here whose moment matrix is D3Q15.
+//
+// The expressions below are the exact rational rows of that matrix and of its
+// inverse, grouped so that the shared diagonal sums appear once; they are the
+// code a 15x15 matrix-vector product would produce, without the matrix.
+FLBM_HD inline void MRTForwardD3Q15 (double const f[15], double m[15])
+{
+    double const d0  = f[7]-f[8];
+    double const d1  = f[9]-f[10];
+    double const d2  = f[11]-f[12];
+    double const d3  = f[13]-f[14];
+    double const s01 = f[7]+f[8];
+    double const s23 = f[9]+f[10];
+    double const s45 = f[11]+f[12];
+    double const s67 = f[13]+f[14];
+    double const ax  = f[1]+f[2];
+    double const ay  = f[3]+f[4];
+    double const az  = f[5]+f[6];
+    double const dg  = s01+s23+s45+s67;      // the eight diagonals
+    double const dx  = d0+d1+d2+d3;          // c_x of the diagonals, +-1
+    double const dy  = d0+d1-d2-d3;          // c_y
+    double const dz  = d0-d1+d2-d3;          // c_z
+    m[0]  = f[0]+ax+ay+az+dg;
+    m[1]  = -2.0*f[0]-ax-ay-az+dg;
+    m[2]  = 16.0*f[0]-4.0*(ax+ay+az)+dg;
+    m[3]  = f[1]-f[2]+dx;
+    m[4]  = -4.0*f[1]+4.0*f[2]+dx;
+    m[5]  = f[3]-f[4]+dy;
+    m[6]  = -4.0*f[3]+4.0*f[4]+dy;
+    m[7]  = f[5]-f[6]+dz;
+    m[8]  = -4.0*f[5]+4.0*f[6]+dz;
+    m[9]  = 2.0*ax-ay-az;
+    m[10] = ay-az;
+    m[11] = s01+s23-s45-s67;
+    m[12] = s01-s23-s45+s67;
+    m[13] = s01-s23+s45-s67;
+    m[14] = d0-d1-d2+d3;
+}
+
+// Inverse transform, f = Minv m.  Every entry is a small rational, so it is
+// written as such.  `a` is shared by the six axis rows, `b` by the eight
+// diagonals, and (x1,x2), (y1,y2), (z1,z2) are the momentum/energy-flux pairs
+// whose sums with weights (1,1/4) are the diagonal groups.
+FLBM_HD inline void MRTInverseD3Q15 (double const m[15], double f[15])
+{
+    double const a  = m[0]*(1.0/15.0)-m[1]*(1.0/18.0)-m[2]*(1.0/90.0);
+    double const b  = m[0]*(1.0/15.0)+m[1]*(1.0/18.0)+m[2]*(1.0/360.0);
+    double const x1 = m[3]*0.1;
+    double const x2 = m[4]*0.1;
+    double const y1 = m[5]*0.1;
+    double const y2 = m[6]*0.1;
+    double const z1 = m[7]*0.1;
+    double const z2 = m[8]*0.1;
+    double const cx = x1+0.25*x2;
+    double const cy = y1+0.25*y2;
+    double const cz = z1+0.25*z2;
+    double const qx = m[9]*(1.0/12.0);
+    double const qy = m[10]*0.25;
+    double const d  = m[11]*0.125;
+    double const e  = m[12]*0.125;
+    double const g  = m[13]*0.125;
+    double const h  = m[14]*0.125;
+    f[0]  = m[0]*(1.0/15.0)-m[1]*(1.0/9.0)+m[2]*(2.0/45.0);
+    f[1]  = a+x1-x2+m[9]*(1.0/6.0);
+    f[2]  = a-x1+x2+m[9]*(1.0/6.0);
+    f[3]  = a+y1-y2-qx+qy;
+    f[4]  = a-y1+y2-qx+qy;
+    f[5]  = a+z1-z2-qx-qy;
+    f[6]  = a-z1+z2-qx-qy;
+    f[7]  = b+cx+cy+cz+d+e+g+h;
+    f[8]  = b-cx-cy-cz+d+e+g-h;
+    f[9]  = b+cx+cy-cz+d-e-g-h;
+    f[10] = b-cx-cy+cz+d-e-g+h;
+    f[11] = b+cx-cy+cz-d-e+g-h;
+    f[12] = b-cx+cy-cz-d-e+g+h;
+    f[13] = b+cx-cy-cz-d+e-g+h;
+    f[14] = b-cx+cy+cz-d+e-g-h;
+}
+
+
+// Equilibrium moments for density rho and velocity (ux,uy,uz).
+FLBM_HD inline void MRTEquilibriumD3Q15 (double const rho, double const ux, double const uy, double const uz, double meq[15])
+{
+    double const uu = ux*ux+uy*uy+uz*uz;
+    meq[0]  = rho;
+    meq[1]  = rho*( uu-1.0);
+    meq[2]  = rho*(1.0-5.0*uu);
+    meq[3]  = rho*ux;
+    meq[4]  = -rho*ux*(7.0/3.0);
+    meq[5]  = rho*uy;
+    meq[6]  = -rho*uy*(7.0/3.0);
+    meq[7]  = rho*uz;
+    meq[8]  = -rho*uz*(7.0/3.0);
+    meq[9]  = rho*(2.0*ux*ux-uy*uy-uz*uz);
+    meq[10] = rho*(uy*uy-uz*uz);
+    meq[11] = rho*ux*uy;
+    meq[12] = rho*uy*uz;
+    meq[13] = rho*ux*uz;
+    meq[14] = 0.0;
+}
+
+// One-cell D3Q15 MRT collision.  Same contract as MRTCollideD2Q9: `f` are the
+// populations of one component, `rho` and (ux,uy,uz) its macroscopic state,
+// (Fx,Fy,Fz) the force acting on it, `dt` the time step, `s_v` = 1/tau the rate
+// of the five stress moments and `s_pi` that of the third-order moment.  The
+// result is written to `fn` as the change to subtract, f_new[k] = f[k]-fn[k].
+FLBM_HD inline void MRTCollideD3Q15
+(
+    double const f[15],
+    double const rho, double const ux, double const uy, double const uz,
+    double const Fx,  double const Fy,  double const Fz,
+    double const dt,
+    double const s_rho, double const s_e, double const s_sai,
+    double const s_j,   double const s_q,
+    double const s_v,   double const s_pi,
+    double const * frc,
+    double const * src,
+    double       fn[15]
+)
+{
+    double Sr[15], mf[15], meq[15], Mf[15], ms[15];
+    Sr[0]  = s_rho;
+    Sr[1]  = s_e;
+    Sr[2]  = s_sai;
+    Sr[3]  = s_j;
+    Sr[4]  = s_q;
+    Sr[5]  = s_j;
+    Sr[6]  = s_q;
+    Sr[7]  = s_j;
+    Sr[8]  = s_q;
+    Sr[9]  = s_v;
+    Sr[10] = s_v;
+    Sr[11] = s_v;
+    Sr[12] = s_v;
+    Sr[13] = s_v;
+    Sr[14] = s_pi;
+
+    MRTForwardD3Q15(f,mf);
+    MRTEquilibriumD3Q15(rho,ux,uy,uz,meq);
+
+    // Guo forcing in moment space.  Rows 0 and 14 have no forcing, the
+    // momentum rows get F itself, the energy-flux rows -7/3 F and the stress
+    // rows the symmetric combinations below.
+    double const uF = ux*Fx+uy*Fy+uz*Fz;
+    Mf[0]  = 0.0;
+    Mf[1]  =  2.0*uF;
+    Mf[2]  = -10.0*uF;
+    Mf[3]  = Fx;
+    Mf[4]  = -Fx*(7.0/3.0);
+    Mf[5]  = Fy;
+    Mf[6]  = -Fy*(7.0/3.0);
+    Mf[7]  = Fz;
+    Mf[8]  = -Fz*(7.0/3.0);
+    Mf[9]  = 2.0*(2.0*Fx*ux-Fy*uy-Fz*uz);
+    Mf[10] = 2.0*(Fy*uy-Fz*uz);
+    Mf[11] = Fx*uy+Fy*ux;
+    Mf[12] = Fy*uz+Fz*uy;
+    Mf[13] = Fx*uz+Fz*ux;
+    Mf[14] = 0.0;
+
+    // src is the caller's extra moment space source (NULL for the plain MRT),
+    // integrated like the Guo source without any relaxation factor.
+    for (size_t k=0;k<15;++k)
+        ms[k] = Sr[k]*(mf[k]-meq[k])
+              - dt*(1.0-0.5*Sr[k])*Mf[k]
+              - dt*(1.0-0.5*Sr[k])*((frc!=NULL)?frc[k]:0.0)
+              - dt*((src!=NULL)?src[k]:0.0);
+
+    MRTInverseD3Q15(ms,fn);
+}
+
+
+} // namespace FLBM
+
+#ifdef USE_CUDA
+
 namespace FLBM
 {
 struct lbm_aux
@@ -40,9 +436,6 @@ struct lbm_aux
     real3      C[27];       ///< Collection of discrete velocity vectors
     real       EEk[27];     ///< Dyadic product of discrete velocities for LES calculation
     real       W[27];       ///< Collection of discrete weights
-    real       M[729];      ///< Matrix for MRT
-    real       Mi[729];     ///< Inverse matrix for MRT
-    real       S[27];       ///< Vector with relaxation times for MRT
     real       Tau[3];      ///< Collection of characteristic collision times
     real       Cs;          ///< Lattice speed
     real       Sc;          ///< Smagorinsky constant
@@ -158,21 +551,6 @@ __global__ void cudaCheckUpLoad (lbm_aux const * lbmaux)
         printf("Wk     %d %f       \n",i,lbmaux[0].W[i]);
         printf("EEk    %d %f       \n",i,lbmaux[0].EEk[i]);
         printf("Op     %d %lu      \n",i,lbmaux[0].Op[i]);
-        printf("Sk     %d %f       \n",i,lbmaux[0].S[i]);
-    }
-    for (size_t i=0;i < lbmaux[0].Nneigh;i++)
-    {
-        for (size_t j=0;j < lbmaux[0].Nneigh;j++)
-        {
-            printf("M      %d %lu %f    \n",i,j,lbmaux[0].M [j+i*lbmaux[0].Nneigh]);
-        }
-    }
-    for (size_t i=0;i < lbmaux[0].Nneigh;i++)
-    {
-        for (size_t j=0;j < lbmaux[0].Nneigh;j++)
-        {
-            printf("Mi     %d %lu %f    \n",i,j,lbmaux[0].Mi[j+i*lbmaux[0].Nneigh]);
-        }
     }
 
     //real Feq = FeqFluid(3,1.0,(real3)(0.2,0.0,0.0),lbmaux);
@@ -431,79 +809,6 @@ __global__ void cudaCollideMP(bool const * __restrict__ IsSolid, real * __restri
             {
                 Ftemp[FIDX(Ncells,Nneigh,il,k,ic)] = F[FIDX(Ncells,Nneigh,il,lbmaux[0].Op[k],ic)];
             }
-        }
-    }
-}
-
-__global__ void cudaCollideSC_MRT(bool const * IsSolid, real * F, real * Ftemp, real3 * BForce, real3 * Vel, real * Rho, lbm_aux const * lbmaux)
-{
-    size_t ic = threadIdx.x + blockIdx.x * blockDim.x;
-    if (ic>=lbmaux[0].Nl*lbmaux[0].Ncells) return;
-
-    // In the direction-major layout the populations of a cell are no longer
-    // contiguous, so gather them into a local frame for the matrix products.
-    const size_t NcellsM = lbmaux[0].Ncells;
-    const size_t NnM     = lbmaux[0].Nneigh;
-    const size_t iclM    = ic/NcellsM;
-    const size_t ic0M    = ic - iclM*NcellsM;
-
-    if (!IsSolid[ic])
-    {
-        real  Cs  = lbmaux[0].Cs;
-        real  dx  = lbmaux[0].dx;
-        real  dt  = lbmaux[0].dt;
-        real  rho = Rho[ic];
-        real3 vel = Vel[ic];
-
-        real f   [27];
-        real ft  [27];
-        real fneq[27];
-        for (size_t k=0;k<NnM;k++) f[k] = F[FIDX(NcellsM,NnM,iclM,k,ic0M)];
-
-        MtVecMul(lbmaux[0].M,f,ft,lbmaux[0].Nneigh,lbmaux[0].Nneigh);
-
-        ft[ 0] = 0.0; 
-        ft[ 1] = lbmaux[0].S[ 1]*(ft[ 1] + rho - rho*dotreal3(vel,vel)/(Cs*Cs));
-        ft[ 2] = lbmaux[0].S[ 2]*(ft[ 2] - rho);
-        ft[ 3] = 0.0;
-        ft[ 4] = lbmaux[0].S[ 4]*(ft[ 4] + 7.0/3.0*rho*vel.x/Cs); 
-        ft[ 5] = 0.0;
-        ft[ 6] = lbmaux[0].S[ 6]*(ft[ 6] + 7.0/3.0*rho*vel.y/Cs); 
-        ft[ 7] = 0.0;
-        ft[ 8] = lbmaux[0].S[ 8]*(ft[ 8] + 7.0/3.0*rho*vel.z/Cs); 
-        ft[ 9] = lbmaux[0].S[ 9]*(ft[ 9] - rho*(2.0*vel.x*vel.x-vel.y*vel.y-vel.z*vel.z)/(Cs*Cs));
-        ft[10] = lbmaux[0].S[10]*(ft[10] - rho*(vel.y*vel.y-vel.z*vel.z)/(Cs*Cs));
-        ft[11] = lbmaux[0].S[11]*(ft[11] - rho*(vel.x*vel.y)/(Cs*Cs));
-        ft[12] = lbmaux[0].S[12]*(ft[12] - rho*(vel.y*vel.z)/(Cs*Cs));
-        ft[13] = lbmaux[0].S[13]*(ft[13] - rho*(vel.x*vel.z)/(Cs*Cs));
-        ft[14] = lbmaux[0].S[14]* ft[14];
-
-        MtVecMul(lbmaux[0].Mi,ft,fneq,lbmaux[0].Nneigh,lbmaux[0].Nneigh);
-
-        bool valid = true;
-        real alpha = 1.0;
-        size_t numit = 0;
-        while (valid&&numit<2)
-        {
-            valid = false;
-            for (size_t k=0;k<lbmaux[0].Nneigh;k++)
-            {
-                Ftemp[FIDX(NcellsM,NnM,iclM,k,ic0M)] = F[FIDX(NcellsM,NnM,iclM,k,ic0M)] - alpha*(fneq[k] - 3.0*lbmaux[0].W[k]*dotreal3(lbmaux[0].C[k],BForce[ic])*dt*dt/dx);
-                if (Ftemp[FIDX(NcellsM,NnM,iclM,k,ic0M)]<0.0)
-                {
-                    real temp = F[FIDX(NcellsM,NnM,iclM,k,ic0M)]/(fneq[k] - 3.0*lbmaux[0].W[k]*dotreal3(lbmaux[0].C[k],BForce[ic])*dt*dt/dx);
-                    if (temp<alpha) alpha = temp;
-                    valid = true;
-                }
-            }
-            if (valid) numit++;
-        }
-    }
-    else
-    {
-        for (size_t k=0;k<lbmaux[0].Nneigh;k++)
-        {
-            Ftemp[FIDX(NcellsM,NnM,iclM,k,ic0M)] = F[FIDX(NcellsM,NnM,iclM,lbmaux[0].Op[k],ic0M)]; 
         }
     }
 }
@@ -1131,5 +1436,196 @@ __global__ void cudaStreamSW2(bool const * IsSolid, real * F, real * Ftemp, real
         Vel[ic] = lbmaux[0].Cs/Rho[ic]*Vel[ic];
     }
 }
+// cudaCollideMP_MRTD2Q9<NN>
+//
+// Multicomponent multiple-relaxation-time collision (D2Q9), the CUDA mirror of
+// Domain::CollideMP_MRTD2Q9.  The shared per-cell arithmetic lives in
+// above in this file, so this kernel and the CPU loop evaluate the same
+// expressions; what is added here is the data layout, the neighbour wrap and
+// the two optional model source terms.
+//
+// The velocity of the equilibrium is the mass weighted average over the layers
+// at the same cell, (sum_il rho_il u_il)/(sum_il rho_il), which is what the
+// multicomponent pseudopotential MRT model of the reference study uses; with
+// `velshift` it also carries the dt F/(2 rho) half step of that scheme.
+//
+// MRTSrc and MRTFrc are the two optional moment space sources of the caller,
+// both moment major: k*Nl*Ncells + il*Ncells + ic (this is NOT the population
+// order, which is (il*Nneigh+k)*Ncells+ic).  MRTFrc joins the Guo source inside
+// the (I - S/2) factor, MRTSrc is integrated outside it; each is NULL when the
+// caller has nothing to add.  The kernel therefore carries no equation of state
+// and no model coefficient: every Shan-Chen specific term is the caller's
+// business (the model fills MRTFrc/MRTSrc in its own force pass).
+template <size_t NN>
+__global__ void cudaCollideMP_MRTD2Q9
+(
+    bool   const * __restrict__ IsSolid,
+    real         * __restrict__ F,
+    real         * __restrict__ Ftemp,
+    real3  const * __restrict__ BForce,
+    real3  const * __restrict__ Vel,
+    real   const * __restrict__ Rho,
+    real   const * __restrict__ MRTSrc,
+    real   const * __restrict__ MRTFrc,
+    real   const s_rho, real const s_e, real const s_sai,
+    real   const s_j,   real const s_q,
+    bool   const velshift,
+    lbm_aux const * __restrict__ lbmaux
+)
+{
+    const size_t Nneigh = (NN>0) ? NN : lbmaux[0].Nneigh;
+    if (Nneigh!=9) return;   // the moment matrix above is D2Q9 only
+    const size_t Ncells = lbmaux[0].Ncells;
+    const size_t Nl     = lbmaux[0].Nl;
+    size_t ic = threadIdx.x + blockIdx.x * blockDim.x;
+    if (ic>=Ncells) return;
+
+    const real Cs   = lbmaux[0].Cs;
+    const real dt   = lbmaux[0].dt;
+    const real iCs  = 1.0/Cs;
+
+    // Shared velocity: mass weighted average over the layers of this cell.  The
+    // stored Vel carries the Cs factor of the streaming pass (Vel = Cs u).
+    // velshift adds the dt F/(2 rho) of the reference scheme per layer, which
+    // becomes dt Fs/2 on the mass weighted average (Domain::MRTVelShift).
+    real3 vs = make_real3(0.0,0.0,0.0);
+    real3 Fs = make_real3(0.0,0.0,0.0);
+    real  den = 0.0;
+    for (size_t il=0;il<Nl;il++)
+    {
+        vs  = vs  + Rho[ic+il*Ncells]*Vel[ic+il*Ncells];
+        den = den + Rho[ic+il*Ncells];
+        if (velshift) Fs = Fs + BForce[ic+il*Ncells];
+    }
+    real3 veff = make_real3(0.0,0.0,0.0);
+    if (den>0.0)
+    {
+        real const k = iCs/den;
+        real const h = (velshift) ? 0.5*dt*Cs : 0.0;
+        veff = make_real3((vs.x+h*Fs.x)*k,(vs.y+h*Fs.y)*k,(vs.z+h*Fs.z)*k);
+    }
+
+    for (size_t il=0;il<Nl;il++)
+    {
+        size_t const c = ic+il*Ncells;
+        if (IsSolid[c])
+        {
+            #pragma unroll
+            for (size_t k=0;k<9;k++) Ftemp[FIDX(Ncells,Nneigh,il,k,ic)] = F[FIDX(Ncells,Nneigh,il,lbmaux[0].Op[k],ic)];
+            continue;
+        }
+
+        const real rho = Rho[c];
+        const real3 FF = BForce[c];
+        const real s_v = 1.0/lbmaux[0].Tau[il];
+
+        real f[9];
+        #pragma unroll
+        for (size_t k=0;k<9;k++) f[k] = F[FIDX(Ncells,Nneigh,il,k,ic)];
+
+        // The caller's extra moment space source, laid out like F: moment k,
+        // layer il, cell ic.  NULL means the plain MRT collide.
+        double srcd[9], frcd[9];
+        #pragma unroll
+        for (size_t k=0;k<9;k++) srcd[k] = (MRTSrc!=NULL)  ? (double)MRTSrc [k*Nl*Ncells+c] : 0.0;
+        #pragma unroll
+        for (size_t k=0;k<9;k++) frcd[k] = (MRTFrc!=NULL) ? (double)MRTFrc[k*Nl*Ncells+c] : 0.0;
+
+        double fd[9], fnd[9];
+        #pragma unroll
+        for (size_t k=0;k<9;k++) fd[k] = f[k];
+        MRTCollideD2Q9(fd,rho,veff.x,veff.y,FF.x,FF.y,dt,s_rho,s_e,s_sai,s_j,s_q,s_v,frcd,srcd,fnd);
+        #pragma unroll
+        for (size_t k=0;k<9;k++) Ftemp[FIDX(Ncells,Nneigh,il,k,ic)] = f[k]-(real)fnd[k];
+    }
 }
+
+// D3Q15 mirror of cudaCollideMP_MRTD2Q9: the same hand-over convention (only
+// Ftemp is filled, Solve owns the swap), the same mass weighted shared velocity
+// (sum_il rho_il u_il)/(sum_il rho_il), the same bounce-back on solid cells,
+// and the per cell arithmetic is FLBM::MRTCollideD3Q15, which the CPU
+// CollideMP_MRTD3Q15 calls as well.  Like the D2Q9 kernel it knows no model:
+// the optional moment space source arrives through MRTSrc, and the D3Q15
+// collide has no built-in model term of its own.
+template <size_t NN>
+__global__ void cudaCollideMP_MRTD3Q15
+(
+    bool   const * __restrict__ IsSolid,
+    real         * __restrict__ F,
+    real         * __restrict__ Ftemp,
+    real3  const * __restrict__ BForce,
+    real3  const * __restrict__ Vel,
+    real   const * __restrict__ Rho,
+    real   const * __restrict__ MRTSrc,
+    real   const * __restrict__ MRTFrc,
+    real   const s_rho, real const s_e, real const s_sai,
+    real   const s_j,   real const s_q, real const s_pi,
+    bool   const velshift,
+    lbm_aux const * __restrict__ lbmaux
+)
+{
+    const size_t Nneigh = (NN>0) ? NN : lbmaux[0].Nneigh;
+    if (Nneigh!=15) return;   // the moment matrix here is D3Q15 only
+    const size_t Ncells = lbmaux[0].Ncells;
+    const size_t Nl     = lbmaux[0].Nl;
+    size_t ic = threadIdx.x + blockIdx.x * blockDim.x;
+    if (ic>=Ncells) return;
+
+    const real Cs  = lbmaux[0].Cs;
+    const real dt  = lbmaux[0].dt;
+    const real iCs = 1.0/Cs;
+
+    real3 vs  = make_real3(0.0,0.0,0.0);
+    real3 Fs  = make_real3(0.0,0.0,0.0);
+    real  den = 0.0;
+    for (size_t il=0;il<Nl;il++)
+    {
+        vs  = vs  + Rho[ic+il*Ncells]*Vel[ic+il*Ncells];
+        den = den + Rho[ic+il*Ncells];
+        if (velshift) Fs = Fs + BForce[ic+il*Ncells];
+    }
+    real3 veff = make_real3(0.0,0.0,0.0);
+    if (den>0.0)
+    {
+        real const k = iCs/den;
+        real const h = (velshift) ? 0.5*dt*Cs : 0.0;
+        veff = make_real3((vs.x+h*Fs.x)*k,(vs.y+h*Fs.y)*k,(vs.z+h*Fs.z)*k);
+    }
+
+    for (size_t il=0;il<Nl;il++)
+    {
+        size_t const c = ic+il*Ncells;
+        if (IsSolid[c])
+        {
+            #pragma unroll
+            for (size_t k=0;k<15;k++) Ftemp[FIDX(Ncells,Nneigh,il,k,ic)] = F[FIDX(Ncells,Nneigh,il,lbmaux[0].Op[k],ic)];
+            continue;
+        }
+
+        real const rho = Rho[c];
+        real3 const FF = BForce[c];
+        real const s_v = 1.0/lbmaux[0].Tau[il];
+
+        // The caller's extra moment space source, laid out like F: moment k,
+        // layer il, cell ic.  NULL means the plain MRT collide.
+        double srcd[15], frcd[15];
+        #pragma unroll
+        for (size_t k=0;k<15;k++) srcd[k] = (MRTSrc!=NULL)  ? (double)MRTSrc [k*Nl*Ncells+c] : 0.0;
+        #pragma unroll
+        for (size_t k=0;k<15;k++) frcd[k] = (MRTFrc!=NULL) ? (double)MRTFrc[k*Nl*Ncells+c] : 0.0;
+
+        double fd[15], fnd[15];
+        #pragma unroll
+        for (size_t k=0;k<15;k++) fd[k] = F[FIDX(Ncells,Nneigh,il,k,ic)];
+        MRTCollideD3Q15(fd,rho,veff.x,veff.y,veff.z,FF.x,FF.y,FF.z,dt,
+                        s_rho,s_e,s_sai,s_j,s_q,s_v,s_pi,frcd,srcd,fnd);
+        #pragma unroll
+        for (size_t k=0;k<15;k++) Ftemp[FIDX(Ncells,Nneigh,il,k,ic)] = fd[k]-(real)fnd[k];
+    }
+}
+
+}
+
+#endif // USE_CUDA
+
 #endif //MECHSYS_LBM_CUH

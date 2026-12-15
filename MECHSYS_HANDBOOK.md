@@ -808,6 +808,291 @@ them outside the checkout. The durable FLBM code rules (force write-back,
 `dom.Nthread`, `FLBM::FIDX`, raw second moment) are in `MEMORY.md` and
 `AGENTS.md`.
 
+### 5.2 The FLBM stage hooks (user force, collide, stream, step)
+
+`FLBM::Domain` exposes the stages of `Solve` as function pointers, so a model can
+replace a built-in pass without copying the domain:
+
+```cpp
+typedef void (*ptStage_t) (Domain & Dom, void * UserData);   // a step stage
+
+ptStage_t pForce,   pCollide,   pStream,   pStep;     // CPU; NULL = built-in
+ptStage_t pForceCU, pCollideCU, pStreamCU, pStepCU;   // CUDA (#ifdef USE_CUDA)
+void *    UserData;                                  // context for all of them
+```
+
+Three points of the design:
+
+- **Free functions, not member pointers.** The earlier `ptCollide_t =
+  void (Domain::*)()` could only rebind a method `Domain` already had, so no
+  case could supply an operator of its own — the one thing a user hook is for.
+  `ptStage_t` is the same shape as `ptDFun_t` (`Setup`/`Report`) and as
+  `lib/dem/domain.h`'s `ptFun_t`, and a case installs one with
+  `Dom.pForce = &MyForce;`.
+- **One context, `Dom.UserData`.** The hook gets the model state as an argument
+  instead of casting it out of the domain, and the same `void*` serves
+  `ptSetup`/`ptReport` and every stage. `SCGrid::Install` writes
+  `Dom.UserData = st`. (The old separate `UserForceData` is gone.)
+- **A hook replaces its pass, it does not wrap it.** Built-ins and hooks share
+  one contract, so a replacement does exactly what the built-in it replaces
+  does (see the swap convention below).
+
+`Solve` resolves them in this order: `pStep` (whole NavierStokes step, both
+backends, owns every swap) → `pForce`/`pCollide`/`pStream` individually →
+built-in. Everything left `NULL` reproduces the old dispatch exactly.
+
+```cpp
+if (pForceCU  !=NULL) (*pForceCU  )((*this),UserData);   // #ifdef USE_CUDA branch
+if (pForce    !=NULL) (*pForce    )((*this),UserData);   // CPU branch, the #else
+```
+
+Properties a replacement pass must respect:
+
+- **It is not gated.** The built-in passes only run when `|G|>1e-12`, and the
+  pair list is only built when `|G|`, `|Gs|` or `Nl>1` is non-zero; a user pass
+  always runs, for any `Nl`, so it must tolerate `NCellPairs == 0`.
+- **`BForce` is already zero.** `StreamSC`/`StreamMP` on the CPU and
+  `cudaFusedStreamMacro` on the GPU zero `BForce` at the end of every step, so a
+  pass accumulates with `+=`/`atomicAdd` and needs no reset. A `Setup` callback
+  that writes `BForce` every step (gravity) is overwritten by the pass.
+- **Device addressing.** Use `Dom.pBForce`, `Dom.pRho`, `Dom.pIsSolid`,
+  `Dom.pCellPairs` and `Dom.plbmaux` (`plbmaux[0].NCPairs` is the pair count),
+  lay `F` out with `FLBM::FIDX`, and launch with `Dom.Nthread` and ceiling
+  division. Per-layer arrays are flat: `il*Ncells + cell`.
+- **`Nproc` is 1 until `Solve` sets it.** Every constructor now initialises it;
+  before that change it was genuinely uninitialised, so a CPU pass invoked
+  outside `Solve` read an arbitrary `num_threads`.
+- `DnLoadDevice` restores `F`, `Rho` and `Vel` only — not `BForce`. Read the
+  device force through `dom.pBForce` (`thrust::copy` from a
+  `thrust::device_ptr<real3>`). It runs only in `Solve`'s output block, so a
+  driver that wants to measure the equilibrium state of a run in chunks must
+  call `Dom.DnLoadDevice()` itself after each `Solve`; otherwise the host
+  arrays still hold the seed and every measurement is the initial condition.
+- `Solve(Tf,...)` takes an **absolute** final time, not a step count:
+  `Dom.Solve(Dom.Time+n, ...)` advances `n` steps from wherever the domain is.
+  A chunked driver must recompute the target each call (`Dom.Time + n`), and
+  from `Time = 0` a target of `n+1` runs `n+1` collisions. The per-call banner
+  prints every time; a driver that wants a clean table redirects `stdout`
+  around the call (the two benchmarks in `/home/sergio/tflbm_scgrid` do, with a
+  `depth` counter so nesting stays safe).
+- Exceptions are thrown by pointer: `throw new Fatal(...)`. Catch `Fatal *` and
+  call `e->Cout()` then `delete e` (what `MECHSYS_CATCH` expands to); a
+  `catch (Fatal &)` never matches. `Fatal` has no `Message()` accessor.
+
+Two build-level traps when writing an out-of-tree model:
+
+1. MechSys cases are a **single translation unit**; the headers define
+   non-inline host symbols, so linking two objects that both include
+   `flbm/Domain.h` fails with `multiple definition of FLBM::cudaCollideSC_MRTD3Q15`.
+   A model is `#include`d by the driver, not compiled separately.
+2. The CPU backend of a `.cu` source is built from a `.cpp` wrapper. The
+   `mechsyscc -- -x c++` shortcut does not work: forwarded flags precede the
+   sources but the libraries follow them, so g++ parses the `.so` files as C++
+   (`stray '\177' in program`).
+
+The working example is the user model in `/home/sergio/tflbm_scgrid`:
+`SCGridForces.h` (Peng-Robinson multicomponent Shan-Chen grid forcing, ported
+from the `~/ToSergio_suction` research fork), `test_scgrid.cu`, a `Makefile` for
+the GPU and CPU builds, and a `--check` mode that evaluates one force pass
+through both implementations and compares them (they agree to round-off). The
+model file is a header, not a translation unit: the case `.cu` includes it, its
+host entry points are `inline` and its kernels are compiled there, the same
+arrangement as `lib/flbm/lbm.cuh`. Its
+EOS parameters are the POD `SCGrid::EOS` (`a, b, R, Tc, omega, kappa`), handed
+to `PsiPR`; `SCGrid::Defaults` installs the reference values so a case overrides
+only what it changes.
+
+The collision is selectable three ways, in this order: the `pCollide`/
+`pCollideCU` hook (a `ptStage_t`, wins when non-NULL), the plain switch
+`Domain::CollideMethod` (enum `LBMCollide`), then the built-in. Everything
+`NULL`/`SRT` keeps the built-in BGK dispatch (`CollideSC`/`CollideMP`,
+`cudaCollideMP` with the shared `Vmix`, the entropic limiter and Smagorinsky),
+so a case that sets nothing is byte-identical to the old library. `Solve` keeps
+streaming outside the collide hook.
+
+The switch is what a driver normally sets, because it does not have to name a
+collide function:
+
+```cpp
+Dom.CollideMethod = MRTD2Q9;   // SRT is the default; nothing else to set
+```
+
+`SRT` means the built-in `CollideSC`/`CollideMP` and their CUDA launches (BGK,
+with the `Sc = 0.17` Smagorinsky default); `MRTD2Q9` and `MRTD3Q15` mean the
+`CollideMP_MRT*` pairs below, for `Nneigh` 9 / 15 and `Nl <= 3` only. A
+mismatch throws once at the top of `Solve`, not once per step. The hook route is
+for a scheme the library does not ship; `test_scgrid --mrt-hook` installs one
+(`CollideMRT`/`CollideMRTCU` forward to the library collide) and must give
+exactly the same numbers as `--mrt`, which it does.
+
+The two backends have **different hand-over conventions**, and a user collide
+must follow the one of its own backend:
+
+* CPU `CollideSC`/`CollideMP` end by swapping `F` and `Ftemp`; `Solve` does not
+  swap on that path. A CPU user collide must do the same swap (forgetting it
+  streams the pre-collision state — the run still looks plausible, which makes
+  the bug expensive to spot).
+* CUDA kernels only write `Ftemp`; `Solve` swaps `pF`/`pFtemp` afterwards.
+
+The shipped alternative is the D2Q9 MRT collide ported from `~/ToSergio_suction`
+(Guo forcing from `BForce`, Li's improved forcing in moments 1-2, optional
+surface-tension terms `sigma_ff` and `gamma_q`), with two entry points of the
+same operator: `Domain::CollideMRTD2Q9()` / `CollideMRTD2Q9_CU()` for a single
+component (`Nl == 1`, throws otherwise) and `Domain::CollideMP_MRTD2Q9()` /
+`CollideMP_MRTD2Q9_CU()` for several fluids. `CollideMethod == MRTD2Q9` picks by
+the layer count, so the single phase case is the degenerate one: the layer loop
+and the mass weighted mixture velocity reduce to that one fluid, and the two
+entries give bit-identical populations. The arithmetic is the first block of
+`lib/flbm/lbm.cuh` (`MRTForwardD2Q9`, `MRTInverseD2Q9`, `MRTEquilibriumD2Q9`, `MRTCollideD2Q9`,
+`FLBM_HD`), so
+both backends run the same code and agree to round-off — verified by the
+library test `tflbm/tclbm10` (`--d2q9` here, `--d3q15` and `--sc` for the other
+two): a uniform state is an exact fixed point (M*f_eq = m_eq, so any wrong `M`
+entry shows up as O(1)), and a scrambled state with forcing and both moment
+channels matches CPU vs GPU to ~1e-16. `test_scgrid --mrt --check` adds the same
+comparison under the real two-layer SC state and its model channels. The MRT run also reproduces bit-for-bit-comparable totals across
+backends (`-1.54e-02, -1.73e-02` relative mass change from both), while the BGK
+run only agrees to ~1e-6 because its GPU `atomicAdd` order feeds a chaotic
+multiphase trajectory.
+
+Limits and ownership: MRT needs `Nneigh == 9` (D2Q9) and `Nl <= 3` (the kernel
+reads `Tau` from `lbmaux.Tau[3]`) and throws otherwise. The relaxations are
+members (`s_rho=1`, `s_e=1.1`, `s_sai=1.1`, `s_j=1`, `s_q=1.5`, `gamma_q=0`).
+The `sigma_ff`/`gamma_q` corrections need the per-cell pseudopotential and the
+intra-component force, which the library cannot derive from an arbitrary EOS, so
+the **caller owns** two flat arrays indexed `il*Ncells+ic` — `Vec3_t * FIntra`
+and `double * PsiFld` on the host, `real3 * pFIntra` and `real * pPsiFld` on the
+device — published by the force pass every step. With both `NULL` the collide is
+still correct as long as `sigma_ff` and `gamma_q` are zero. MRT has **no**
+entropic limiter (faithful to the reference), so populations may go negative.
+
+The D3Q15 scheme has its own MRT collide, built by the same recipe from the
+15x15 moment matrix `m = (rho, e, e2, jx, qx, jy, qy, jz, qz, Nxx, Nyy-Nzz,
+Pxy, Pyz, Pxz, Txyz)`:
+`MRTForwardD3Q15`, `MRTInverseD3Q15`, `MRTEquilibriumD3Q15` and `MRTCollideD3Q15`
+in the same host+device block of `lib/flbm/lbm.cuh`, `Domain::CollideMP_MRTD3Q15`,
+`Domain::CollideMP_MRTD3Q15_CU` and the kernel `cudaCollideMP_MRTD3Q15` (with the
+`Nl==1` entry points `CollideMRTD3Q15`/`_CU`, a guard that forwards like the
+D2Q9 pair), selected
+with `Dom.CollideMethod = MRTD3Q15;`. Moment rows are `(rho, e, e2, jx, qx, jy,
+qy, jz, qz, Nxx, Nyy-Nzz, Pxy, Pyz, Pxz, Txyz)`, the relaxations are
+`(s_rho, s_e, s_sai, s_j, s_q, s_j, s_q, s_j, s_q, s_nu x5, s_pi)` with
+`s_nu = 1/tau` and `s_pi` a member (default 1; the legacy D3Q15 MRT used
+`8(2-1/tau)/(8-1/tau)`), and the collision is the same expression as D2Q9. It has
+no entropic limiter and no model source terms — `sigma_ff` and `gamma_q` belong
+to the nine-moment set and are ignored by it.
+
+The expanded rows are the exact rational entries of that matrix and of its
+inverse, grouped so each shared diagonal sum appears once. Do not hand-edit
+them: derive them from the moment definition (sympy, `M.inv()`) and let
+`tflbm/tclbm10 --d3q15` compare `MRTForwardD3Q15` with its own 15x15 reference
+table (the test owns that table; the library carries no matrix),
+`MRTInverseD3Q15` with the round trip, and `MRTEquilibriumD3Q15` with `M f_eq`,
+then run one collide through both
+backends.
+
+Both MRT collides apply the force through `(I - S/2)`, with the raw second
+moment as the equilibrium velocity, so the momentum input per step is
+`(1 - s_j/2) dt F`. `s_j = 0` gives the whole force and `s_j = 1` half of it;
+the member default is 1, so a forced MRT run that must match `du/dt = F/rho` has
+to set `Dom.s_j = 0` (which is what the legacy D3Q15 MRT used).
+
+#### The MRT collide takes its model terms from the case
+
+Neither MRT collide contains an equation of state, a pseudopotential or a model
+coefficient. The terms of a model arrive through two moment-space arrays, one
+per convention the reference scheme uses:
+
+    double * MRTFrc            // host, extra FORCE moments, inside (I-S/2)
+    double * MRTSrc            // host, extra SOURCE moments, outside it
+    real   * pMRTFrc           // device mirrors, same layout
+    real   * pMRTSrc
+
+They are **data, not a pass**. The model fills them in its own force pass
+(`pForce`/`pForceCU`), which `Solve` always runs before the collide, so the
+collide that reads them sees exactly the state it is about to relax — in
+particular the `Vel` the previous collide wrote, which is the shared `Vmix`.
+`SCGrid::CalcForce` ends with `SCGrid::FillMRTSrc`, which is why the model needs
+no third pass and no extra sweep: psi and the intra-component force are already
+in cache in the pass that publishes them. A `NULL` array silences only that
+channel, and both `NULL` is the plain operator; the model clears both when its
+coefficients are zero.
+
+Why two channels: the reference scheme multiplies its forcing term by
+`(I - dt K/2)` (its Eq. 11) and does *not* relax its surface-tension vector
+(its Eq. 23), and both land in moment rows 1 and 2, so a single array cannot
+separate them. `MRTFrc[k]` therefore joins `M F_src` and picks up the factor
+once, in the collide; `MRTSrc[k]` is the **rate** of moment `k`, integrated as
+`-dt*src[k]`, and a model that needs an `s`-dependent factor writes it into
+`src` itself. Putting a term in the wrong channel is the classic error here: in
+`MRTFrc` it gets `(1 - s/2)` twice if the model also applies it.
+
+A general body force (gravity, Lorentz, drag, Coriolis, an immersed-boundary
+force) needs neither channel: the collides build the exact moment transform of
+the Guo distribution themselves, so `Dom.BForce` (or a `pForce` pass that writes
+it) is the whole interface. The two channels are for terms the Guo
+vector cannot carry. The built-in vectors, both verified against `M (Guo)` to
+round-off, are
+
+    D2Q9    M = (1, e, e2, jx, qx, jy, qy, Nxx, Nxy)
+            M F = (0, 6u.F, -6u.F, Fx, -Fx, Fy, -Fy,
+                   2(ux Fx - uy Fy), ux Fy + uy Fx)
+
+    D3Q15   M = (1, e, e2, jx, qx, jy, qy, jz, qz, Nxx, Nyy-Nzz, Pxy, Pyz, Pxz, T)
+            M F = (0, 2u.F, -10u.F, Fx, -7Fx/3, Fy, -7Fy/3, Fz, -7Fz/3,
+                   2(2Fx ux - Fy uy - Fz uz), 2(Fy uy - Fz uz),
+                   Fx uy + Fy ux, Fy uz + Fz uy, Fx uz + Fz ux, 0)
+
+The constants are a consequence of these particular bases, not universal. Two
+rows are structurally zero for any force (the mass row and the D3Q15 `Txyz`
+row), which is why a force never needs a source in them.
+
+Both arrays are **moment major**, `k*Nl*Ncells + il*Ncells + ic`. That is not
+the population order — `FLBM::FIDX` is `(il*Nneigh+k)*Ncells+ic`, layer major —
+so a model must not reuse a population index for them. The D2Q9 and D3Q15
+arrays are 9 and 15 entries per cell, and the moment rows differ, so terms
+written for one lattice are meaningless on the other (both collide adapters
+reject a mismatched `Nneigh`).
+
+#### The two half steps of the MRT forcing
+
+`MRTCollideD2Q9`/`MRTCollideD3Q15` relax the momentum rows with `s_j` and add
+the source as `(I - S/2) M F_src`, and the shared equilibrium velocity they are
+given carries no force term. On its own that applies `(1 - s_j/2) dt F` of
+momentum per step, so `s_j = 1` (the member default) applies half of `dt F`. The
+other half is the `dt F/(2 rho)` shift of the equilibrium velocity, which the
+reference scheme uses (its Eq. 11, `Vel = (sum f c + dt F/2)*Cs/rho`) and which
+the library exposes as `bool Domain::MRTVelShift`, default `false`. With the
+flag on and `s_j = 1` the momentum input is exactly `dt F`; the flag off with
+`s_j = 0` also gives `dt F` (the source carries it all), but the two are
+different schemes because the momentum moment is relaxed differently. The flag
+is applied per layer before the mass weighted average, in all four places that
+build the shared velocity: `CollideMP_MRTD2Q9`, `CollideMP_MRTD3Q15`,
+`cudaCollideMP_MRTD2Q9` and `cudaCollideMP_MRTD3Q15` (which take a
+`bool velshift` argument threaded through `LaunchCollideMP_MRT*`).
+
+The reference user model (`/home/sergio/tflbm_scgrid/SCGridForces.h`) is where
+the pseudopotential terms live: `SCGrid::MRTSourceCell` is the host+device
+function that turns psi, the intra-component force and the weighted second
+moments of the psi gradient into the two kinds of term of the reference study —
+the improved forcing of Li et al. in `frc` moments 1-2 (it is a force moment,
+so it goes in `MRTFrc` and the library applies `(I-S/2)`), and the surface
+tension in `src` moments 1, 2, 7 and 8 (it is a source with its own rates, so it
+goes in `MRTSrc`). `SCGrid::FillMRTSrc` / `FillMRTSrcCU` are the passes that
+gather psi, wrap the stencil and call it. Both coefficients (`sigma_ff`,
+`gamma_q`) sit in `SCGrid::Aux`, not in the domain.
+
+The flbm `Domain` builds no runtime MRT matrices: `M`, `Minv`, `S`, the
+`Inv(M,Minv)` of both constructors, the `lbm_aux.M`/`Mi`/`S` mirrors and the
+two legacy routines that read them (`CollideMRTD3Q15`,
+`cudaCollideSC_MRTD3Q15`) were removed once both collides became the expanded
+rational rows, and the four `MD2Q5`/`MD2Q9`/`MD3Q15`/`MD3Q19` statics went with
+them (three of them had never even been defined). The library now carries no MRT
+matrix at all: `tflbm/tclbm10 --d3q15` owns the 15x15 reference table that the
+expansion is checked against. The shipping D3Q15 MRT is `CollideMP_MRTD3Q15`
+above one layer and `CollideMRTD3Q15` at `Nl==1`.
+
+
 ## 6. Accuracy verification procedure
 
 ### 6.1 Recreate a clean baseline
@@ -1116,7 +1401,10 @@ beta for accuracy, not as a time knob.
 ```
 
 The default is `mpm` (standard particle-grid, `ndiv=50`); pass `cpdi` to
-enable the refined CPDI mesh (`ndiv=125`, `beta=1`).  In CPDI, the end load is
+enable the refined CPDI mesh (`ndiv=125`, `beta=1`).  `AddRectangularBeamMesh`
+builds the exact Cartesian body mesh; do not reintroduce the former random
+vertex jitter.  It changed the initial mass and grid spacing and had no
+validated purpose.  In CPDI, the end load is
 applied **only to boundary corners in the tip slice**.  The last cross-section
 of the rectangular beam is an external face, so selecting corners by `x` alone
 is sufficient; no `BFac`/`BoundaryMesh` mask is needed.  `ForcePar` is empty.  Non-CPDI applies the

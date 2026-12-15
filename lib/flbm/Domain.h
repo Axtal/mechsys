@@ -26,9 +26,10 @@
 #include <hdf5_hl.h>
 #endif
 
-#ifdef USE_CUDA
+// lbm.cuh is included in every build: its first block is the host+device D2Q9
+// MRT arithmetic used by CollideMP_MRTD2Q9, and everything else in it is inside
+// #ifdef USE_CUDA.
 #include <mechsys/flbm/lbm.cuh>
-#endif
 
 // Std lib
 #ifdef USE_OMP
@@ -61,6 +62,23 @@ enum LBMSolver
     PhaseFieldIce,
     PhaseField,
     ShallowWater,
+};
+
+//The collision operator a case selects through Domain::CollideMethod.  SRT is
+//the single relaxation time (BGK) collide that Solve has always dispatched to,
+//so it is the default.  The two MRT entries name their lattice scheme, like
+//every other MRT symbol in the library: MRTD2Q9 is the D2Q9 pair and MRTD3Q15
+//the D3Q15 one.  For a single fluid (Nl==1) Solve routes MRTD2Q9 to the single
+//component entry CollideMRTD2Q9 / CollideMRTD2Q9_CU, for more layers to
+//CollideMP_MRTD2Q9 / CollideMP_MRTD2Q9_CU; the two are the same operator and
+//produce identical numbers at Nl==1.  Setting the collide pointers
+//pCollide/pCollideCU explicitly still wins over this flag, so an installed
+//callback is never silently replaced.
+enum LBMCollide
+{
+    SRT,        ///< Single relaxation time: the built-in CollideSC/CollideMP (default)
+    MRTD2Q9,    ///< Multiple relaxation time, D2Q9: CollideMRTD2Q9 (Nl==1) or CollideMP_MRTD2Q9 (+_CU)
+    MRTD3Q15,   ///< Multiple relaxation time, D3Q15: CollideMRTD3Q15 (Nl==1) or CollideMP_MRTD3Q15 (+_CU)
 };
 
 namespace FLBM
@@ -96,22 +114,22 @@ public:
 	static const size_t   OPPOSITED3Q15 [15]; ///< Opposite directions (D3Q15)
 	static const size_t   OPPOSITED3Q19 [19]; ///< Opposite directions (D3Q19)
 	//static const size_t   OPPOSITED3Q27 [27]; ///< Opposite directions (D3Q27)
-    static const double   MD2Q5       [5][5]; ///< MRT transformation matrix (D2Q5)
-    static const double   MD2Q9       [9][9]; ///< MRT transformation matrix (D2Q9)
-    static const double   MD3Q15    [15][15]; ///< MRT transformation matrix (D3Q15)
-    static const double   MD3Q19    [19][19]; ///< MRT transformation matrix (D3Q19)
-    //static const size_t   MD3Q27    [27][27]; ///< MRT transformation matrix (D3Q27)
-    //static const double   SD2Q5          [5]; ///< MRT relaxation time vector (D2Q5)
-    //static const double   SD2Q9          [9]; ///< MRT relaxation time vector (D2Q9)
-    //static const double   SD3Q15        [15]; ///< MRT relaxation time vector (D3Q15)
-    //static const double   SD3Q19        [19]; ///< MRT relaxation time vector (D3Q19)
-    //static       double   SD3Q19        [27]; ///< MRT relaxation time vector (D3Q27)
-    
+
     //typedefs
-    typedef void (*ptDFun_t) (Domain & Dom, void * UserData);
+    typedef void (*ptDFun_t)  (Domain & Dom, void * UserData);                   ///< Setup/Report callback
+    //A step stage that may replace a built-in pass.  It is a free function, not
+    //a member pointer, so a case's own force/collide/stream needs no method on
+    //Domain (with a member pointer only the library's own methods could be
+    //installed), and the model state arrives in the argument instead of being
+    //cast out of the domain.  Same shape as the DEM callbacks (lib/dem/domain.h
+    //ptFun_t) and as ptDFun_t above.
+    typedef void (*ptStage_t) (Domain & Dom, void * UserData);
 
     //Constructors
-    Domain () {};                 ///< Default constructor
+    Domain ()                    ///< Default constructor
+    {
+        Nproc         = 1;
+    };
     Domain (LBMethod      Method, ///< Type of array, for example D2Q9
     Array<double>         nu,     ///< Viscosity for each fluid
     iVec3_t               Ndim,   ///< Cell divisions per side
@@ -134,11 +152,14 @@ public:
     void   ApplyForcesSCSS();                                                     ///< Apply the molecular forces for the single component case with solid surfaces
     void   ApplyForcesMP();                                                       ///< Apply the molecular forces for the multiphase case
     void   ApplyForcesSCMP();                                                     ///< Apply the molecular forces for the both previous cases
-    void   CollideMRT();                                                          ///< The collide step of LBM with MRT
     void   CollideSC();                                                           ///< The collide step of LBM for single component simulations
     void   CollideSCDEM();                                                        ///< The collide step of LBM for DEM coupling
     void   CollideMPM();                                                          ///< The collide step of LBM for MPM coupling
     void   CollideMP();                                                           ///< The collide step of LBM for multi phase simulations
+    void   CollideMRTD2Q9();                                                      ///< The MRT collide step for single component simulations (D2Q9, Nl==1)
+    void   CollideMP_MRTD2Q9();                                                   ///< The MRT collide step for multi phase simulations (D2Q9)
+    void   CollideMP_MRTD3Q15();                                                  ///< The MRT collide step for multi phase simulations (D3Q15)
+    void   CollideMRTD3Q15();                                                     ///< The MRT collide step for single component simulations (D3Q15, Nl==1)
     void   CollideEFS_SRT();                                                      ///< The collide step of LBM for enhanced forcing scheme
     void   StreamSC();                                                            ///< The stream step of LBM SC
     void   StreamMPM();                                                           ///< The stream step of LBM for MPM coupling
@@ -167,6 +188,10 @@ public:
     #ifdef USE_CUDA
     void UpLoadDevice (size_t Nc = 1);                                            ///< Upload the buffers into the coprocessor device
     void DnLoadDevice (size_t Nc = 1);                                            ///< Download the buffers from the coprocessor device
+    void CollideMRTD2Q9_CU ();                                                    ///< The CUDA mirror of CollideMRTD2Q9 (D2Q9, Nl==1)
+    void CollideMP_MRTD2Q9_CU ();                                                 ///< The CUDA mirror of CollideMP_MRTD2Q9 (D2Q9)
+    void CollideMP_MRTD3Q15_CU ();                                                ///< The CUDA mirror of CollideMP_MRTD3Q15 (D3Q15)
+    void CollideMRTD3Q15_CU ();                                                   ///< The CUDA mirror of CollideMRTD3Q15 (D3Q15, Nl==1)
     #endif
     
     #ifdef USE_OMP
@@ -195,6 +220,69 @@ public:
     double *      Psi;                         ///< Parameters for the Shan Chen pseudo potential
     double *      Rhoref;                      ///< Parameters for the Shan Chen pseudo potential
     double        Gmix;                        ///< The mixing constant for multicomponent simulations
+    //User passes.  Each hook replaces the built-in pass of the same name and
+    //receives Dom.UserData as its context.  A hook must do exactly what the
+    //built-in it replaces does:
+    //  CPU : the built-in collide and stream write Ftemp and then swap
+    //        F/Ftemp themselves, so a CPU hook owns its own swap;
+    //  CUDA: the built-in launches write pFtemp and Solve swaps pF/pFtemp
+    //        around them, so a CUDA hook must not swap.
+    //pStep, when set, replaces the whole NavierStokes step (force, collide,
+    //swap, stream) and then owns every swap on both backends; on CUDA it must
+    //leave the post-step populations in Dom.pF.  On CUDA it only fires for
+    //Solver==NavierStokes; the CPU branch has no solver dispatch of its own, so
+    //there it replaces the step for every solver, exactly like the built-in.
+    //Precedence: pStep, then pForce/pCollide/pStream individually, then the
+    //built-in dispatch; NULL everywhere reproduces the old library.
+    ptStage_t     pForce         = NULL;       ///< Force pass; NULL selects ApplyForcesSC/SCSS/MP/SCMP
+    ptStage_t     pCollide       = NULL;       ///< Collide pass; NULL selects CollideSC/CollideMP or CollideMethod
+    ptStage_t     pStream        = NULL;       ///< Stream pass, including the Rho/Vel/BForce update; NULL selects StreamSC/StreamMP
+    ptStage_t     pStep          = NULL;       ///< Whole-step pass; when set it replaces pForce/pCollide/pStream
+    #ifdef USE_CUDA
+    ptStage_t     pForceCU       = NULL;       ///< CUDA force pass; NULL selects cudaApplyForcesSC/SCMP
+    ptStage_t     pCollideCU     = NULL;       ///< CUDA collide pass; NULL selects LaunchCollideSC/LaunchCollideMP or CollideMethod
+    ptStage_t     pStreamCU      = NULL;       ///< CUDA stream pass; NULL selects LaunchFusedStreamMacro
+    ptStage_t     pStepCU        = NULL;       ///< CUDA whole-step pass
+    #endif
+    //The collision operator (see the note above the collide dispatch in Solve).
+    //Three ways to select it, in order of precedence:
+    //  1. pCollide / pCollideCU, a user callback; non-NULL always wins;
+    //  2. CollideMethod, the plain switch: SRT (default) or MRT;
+    //  3. nothing, which is the same as SRT.
+    //SRT is the built-in CollideSC/CollideMP (and cudaCollideSC/cudaCollideMP);
+    //MRT is the D2Q9 nine moment operator for Nl<=3, i.e. CollideMRTD2Q9 for one
+    //fluid and CollideMP_MRTD2Q9 above that (D3Q15 has its own MRTD3Q15 with the
+    //same split: CollideMRTD3Q15 for one fluid, CollideMP_MRTD3Q15 above it).
+    //These defaults are written here, not in the constructors, so that every
+    //constructor (present and future) agrees on them.
+    LBMCollide    CollideMethod  = SRT;        ///< Collision operator: SRT (built-in, default) or MRT (D2Q9)
+    //Parameters of the MRT collision (CollideMP_MRTD2Q9 and its CUDA mirror).  The
+    //defaults are the ones used by the multicomponent pseudopotential MRT
+    //study this port comes from: s_rho = s_j = 1, s_e = s_sai = 1.1, s_q = 1.5,
+    //with both model source terms switched off until the user sets them.
+    double        s_rho          = 1.0;        ///< Relaxation rate of the density moment
+    double        s_e            = 1.1;        ///< Relaxation rate of the energy moment
+    double        s_sai          = 1.1;        ///< Relaxation rate of the energy square moment
+    double        s_j            = 1.0;        ///< Relaxation rate of both momentum moments
+    double        s_q            = 1.5;        ///< Relaxation rate of both energy flux moments
+    double        s_pi           = 1.0;        ///< D3Q15 only: rate of the third order moment Txyz = c_x c_y c_z (the legacy D3Q15 MRT used 8(2-1/tau)/(8-1/tau))
+    bool          MRTVelShift    = false;      ///< MRT: add dt F/(2 rho) to the equilibrium velocity (the reference scheme's Eq. 11) instead of relying on s_j alone
+    //Extra moment space sources of the MRT collide.  They are data, not a pass:
+    //the model fills them in its own force (or step) pass, which Solve always
+    //runs before the collide, so no separate source callback is needed.
+    //Two channels, because the reference scheme uses both kinds:
+    //  MRTFrc  extra force moments.  They join the Guo source inside the
+    //          (I-S/2) factor, so the caller writes the moment and not a rate
+    //          (the reference scheme's forcing correction, its Eq. 14).
+    //  MRTSrc  extra source moments, integrated as the caller writes them, with
+    //          no relaxation of this routine's making (the reference scheme's
+    //          surface tension source, its Eq. 23).
+    double *      MRTFrc         = NULL;       ///< Extra force moments inside the (I-S/2) factor, moment major: k*Nl*Ncells + il*Ncells + ic, Nneigh per cell (NOT the population order, which is (il*Nneigh+k)*Ncells+ic)
+    double *      MRTSrc         = NULL;       ///< Extra source moments outside that factor, same moment major layout
+    #ifdef USE_CUDA
+    real  *       pMRTFrc        = NULL;       ///< Device mirror of MRTFrc
+    real  *       pMRTSrc        = NULL;       ///< Device mirror of MRTSrc
+    #endif
     //Phase Field for Ice parameters 0 solid 1 liquid 2 gas                                             
     double        rho[3];                      ///< Density of the phases
     double        cap[3];                      ///< Heat capcity for each phase
@@ -209,9 +297,6 @@ public:
     double const  *  W;                        ///< An array with the direction weights
     double *      EEk;                         ///< Diadic product of the velocity vectors
     Vec3_t const  *  C;                        ///< The array of lattice velocities
-    Mat_t         M;                           ///< Transformation matrix to momentum space for MRT calculations
-    Mat_t         Minv;                        ///< Inverse Transformation matrix to momentum space for MRT calculations
-    Vec_t         S;                           ///< Vector of relaxation times for MRT
     size_t        Nneigh;                      ///< Number of Neighbors, depends on the scheme
     double        dt;                          ///< Time Step
     double        dx;                          ///< Grid size
@@ -287,14 +372,6 @@ inline Domain::Domain(LBMethod TheMethod, Array<double> nu, iVec3_t TheNdim, dou
         W      = WEIGHTSD3Q15;
         C      = LVELOCD3Q15;
         Op     = OPPOSITED3Q15;
-        M.Resize(Nneigh,Nneigh);
-        Minv.Resize(Nneigh,Nneigh);
-        for (size_t n=0;n<Nneigh;n++)
-        for (size_t m=0;m<Nneigh;m++)
-        {
-            M(n,m) = MD3Q15[n][m];
-        }
-        Inv(M,Minv);
     }
     if (TheMethod==D3Q19)
     {
@@ -316,6 +393,7 @@ inline Domain::Domain(LBMethod TheMethod, Array<double> nu, iVec3_t TheNdim, dou
     Ncells      = Ndim(0)*Ndim(1)*Ndim(2);
     NCellPairs  = 0;
     Nthread     = 256;
+    Nproc       = 1;
     IsFirstTime = true;
     Gamma       = NULL;
     Gammaf      = NULL;
@@ -474,6 +552,7 @@ inline Domain::Domain(LBMethod TheMethod, double Thenu, iVec3_t TheNdim, double 
     Ncells      = Ndim(0)*Ndim(1)*Ndim(2);
     NCellPairs  = 0;
     Nthread     = 256;
+    Nproc       = 1;
     IsFirstTime = true;
     Gamma       = NULL;
     Gammaf      = NULL;
@@ -501,18 +580,6 @@ inline Domain::Domain(LBMethod TheMethod, double Thenu, iVec3_t TheNdim, double 
         W      = WEIGHTSD3Q15;
         C      = LVELOCD3Q15;
         Op     = OPPOSITED3Q15;
-        M.Resize(Nneigh,Nneigh);
-        Minv.Resize(Nneigh,Nneigh);
-        for (size_t n=0;n<Nneigh;n++)
-        for (size_t m=0;m<Nneigh;m++)
-        {
-            M(n,m) = MD3Q15[n][m];
-        }
-        Inv(M,Minv);
-        double tau = 3.0*Thenu*dt/(dx*dx)+0.5;
-        double s   = 8.0*(2.0-1.0/tau)/(8.0-1.0/tau);
-        S.Resize(Nneigh);
-        S = 0.0,1.0/tau,1.0/tau,0.0,s,0.0,s,0.0,s,1.0/tau,1.0/tau,1.0/tau,1.0/tau,1.0/tau,s;
     }
     if (TheMethod==D3Q19)
     {
@@ -1583,102 +1650,6 @@ inline void Domain::CollideMPM()
     Ftemp = tmp;
 }
 
-inline void Domain::CollideMRT()
-{
-    size_t nx = Ndim(0);
-    size_t ny = Ndim(1);
-    size_t nz = Ndim(2);
-
-    #ifdef USE_OMP
-    #pragma omp parallel for schedule(static) num_threads(Nproc)
-    #endif
-    for (size_t ix=0;ix<nx;ix++)
-    for (size_t iy=0;iy<ny;iy++)
-    for (size_t iz=0;iz<nz;iz++)
-    {
-        if (!IsSolid[0][ix][iy][iz])
-        {
-            //double NonEq[Nneigh];
-            //double Q = 0.0;
-            //double tau = Tau[0];
-            double rho = Rho[0][ix][iy][iz];
-            Vec3_t vel = Vel[0][ix][iy][iz];
-            //Vec3_t vel = Vel[0][ix][iy][iz]+dt*BForce[0][ix][iy][iz]/rho;
-            //double VdotV = dot(vel,vel);
-            //for (size_t k=0;k<Nneigh;k++)
-            //{
-                //double VdotC = dot(vel,C[k]);
-                //double Feq   = W[k]*rho*(1.0 + 3.0*VdotC/Cs + 4.5*VdotC*VdotC/(Cs*Cs) - 1.5*VdotV/(Cs*Cs));
-                //NonEq[k] = F[0][ix][iy][iz][k] - Feq;
-                //Q +=  NonEq[k]*NonEq[k]*EEk[k];
-            //}
-            //Q = sqrt(2.0*Q);
-            //tau = 0.5*(tau+sqrt(tau*tau + 6.0*Q*Sc/rho));
-            double *f = F[0][ix][iy][iz];
-            double *ft= Ftemp[0][ix][iy][iz];
-            double fneq[Nneigh];
-            int n=Nneigh,m=1;
-            double a = 1.0,b = 0.0;
-            dgemv_("N",&n,&n,&a,M.data,&n,f,&m,&b,ft,&m);
-
-            ft[ 0] = 0.0; 
-            ft[ 1] = S( 1)*(ft[ 1] + rho - rho*dot(vel,vel)/(Cs*Cs));
-            ft[ 2] = S( 2)*(ft[ 2] - rho);
-            ft[ 3] = 0.0;
-            ft[ 4] = S( 4)*(ft[ 4] + 7.0/3.0*rho*vel(0)/Cs); 
-            ft[ 5] = 0.0;
-            ft[ 6] = S( 6)*(ft[ 6] + 7.0/3.0*rho*vel(1)/Cs); 
-            ft[ 7] = 0.0;
-            ft[ 8] = S( 8)*(ft[ 8] + 7.0/3.0*rho*vel(2)/Cs); 
-            ft[ 9] = S( 9)*(ft[ 9] - rho*(2.0*vel(0)*vel(0)-vel(1)*vel(1)-vel(2)*vel(2))/(Cs*Cs));
-            ft[10] = S(10)*(ft[10] - rho*(vel(1)*vel(1)-vel(2)*vel(2))/(Cs*Cs));
-            ft[11] = S(11)*(ft[11] - rho*(vel(0)*vel(1))/(Cs*Cs));
-            ft[12] = S(12)*(ft[12] - rho*(vel(1)*vel(2))/(Cs*Cs));
-            ft[13] = S(13)*(ft[13] - rho*(vel(0)*vel(2))/(Cs*Cs));
-            ft[14] = S(14)* ft[14];
-            
-            dgemv_("N",&n,&n,&a,Minv.data,&n,ft,&m,&b,fneq,&m);
-
-
-            bool valid = true;
-            double alpha = 1.0, alphat = 1.0;
-            while (valid)
-            {
-                alpha = alphat;
-                valid = false;
-                for (size_t k=0;k<Nneigh;k++)
-                {
-                    Ftemp[0][ix][iy][iz][k] = F[0][ix][iy][iz][k] - alpha*(fneq[k] - 3.0*W[k]*dot(C[k],BForce[0][ix][iy][iz])*dt*dt/dx);
-                    if (Ftemp[0][ix][iy][iz][k]<-1.0e-12)
-                    {
-                        //std::cout << Ftemp[0][ix][iy][iz][k] << std::endl;
-                        valid = true;
-                        double temp =  F[0][ix][iy][iz][k]/(fneq[k] - 3.0*W[k]*dot(C[k],BForce[0][ix][iy][iz])*dt*dt/dx);
-                        if (temp<alphat) alphat = temp;
-                    }
-                    //if (std::isnan(Ftemp[0][ix][iy][iz][k]))
-                    //{
-                        //std::cout << "CollideSC: Nan found, resetting" << std::endl;
-                        //std::cout << " " << alpha << " " << iVec3_t(ix,iy,iz) << " " << k << " " << std::endl;
-                        //throw new Fatal("Domain::CollideSC: Distribution funcitons gave nan value, check parameters");
-                    //}
-                }
-            }
-        }
-        else
-        {
-            for (size_t k=0;k<Nneigh;k++)
-            {
-                Ftemp[0][ix][iy][iz][k] = F[0][ix][iy][iz][Op[k]];
-            }
-        }
-    }
-
-    double ***** tmp = F;
-    F = Ftemp;
-    Ftemp = tmp;
-}
-
 inline void Domain::CollideMP ()
 {
     size_t nx = Ndim(0);
@@ -1745,6 +1716,204 @@ inline void Domain::CollideMP ()
         }
     }
 
+    double ***** tmp = F;
+    F = Ftemp;
+    Ftemp = tmp;
+}
+
+inline void Domain::CollideMP_MRTD2Q9 ()
+{
+    // Multiple-relaxation-time collision of the multicomponent model.  The per
+    // cell arithmetic is FLBM::MRTCollideD2Q9 (lib/flbm/lbm.cuh), shared with
+    // the CUDA kernel cudaCollideMP_MRTD2Q9 so that both backends evaluate
+    // exactly the same expressions; this function only supplies the data layout
+    // and, if the case installed one, the extra moment space source.
+    //
+    // The equilibrium velocity is the mass weighted average of the layers at the
+    // cell, (sum_il rho_il u_il)/(sum_il rho_il), and the streaming pass stores
+    // Vel with the lattice speed factored in (Vel = Cs u), hence the division.
+    //
+    // The model fills MRTFrc/MRTSrc from its own force (or step) pass, which
+    // Solve runs immediately before this collide, so the moments describe the
+    // state the collide is about to read.  This collide knows no equation of
+    // state and no model coefficient.
+    if (Nneigh!=9) throw new Fatal("Domain::CollideMP_MRTD2Q9: the MRT moment matrix is D2Q9 only (Nneigh = %zd)",Nneigh);
+    if (Nl>3)      throw new Fatal("Domain::CollideMP_MRTD2Q9: at most 3 layers are supported (Nl = %zd)",Nl);
+    //The source moments are data, not a pass: the model fills MRTFrc/MRTSrc
+    //in its force (or step) pass, which Solve always runs before this collide.
+
+    size_t nx = Ndim(0);
+    size_t ny = Ndim(1);
+    size_t nz = Ndim(2);
+    size_t Nc = nx*ny*nz;
+
+    #ifdef USE_OMP
+    #pragma omp parallel for schedule(static) num_threads(Nproc)
+    #endif
+    for (size_t ix=0;ix<nx;ix++)
+    for (size_t iy=0;iy<ny;iy++)
+    for (size_t iz=0;iz<nz;iz++)
+    {
+        size_t const ic = ix+iy*nx+iz*nx*ny;
+
+        // Shared velocity of this cell: the mass weighted average of the raw
+        // second moments, plus dt F/(2 rho) per layer when MRTVelShift is set.
+        // That half step is the equilibrium velocity of the reference scheme
+        // (its Eq. 11, `Vel = (sum f c + dt F/2) Cs/rho`); together with the
+        // (I - S/2) factor of the source it makes the momentum input exactly
+        // dt F at s_j = 1.  Without it the source is the only force channel and
+        // s_j = 1 halves the force (s_j = 0 applies all of it).
+        Vec3_t Vmix = OrthoSys::O;
+        Vec3_t Fsum = OrthoSys::O;
+        double den  = 0.0;
+        for (size_t il=0;il<Nl;il++)
+        {
+            Vmix += Rho[il][ix][iy][iz]*Vel[il][ix][iy][iz];
+            den  += Rho[il][ix][iy][iz];
+            if (MRTVelShift) Fsum += BForce[il][ix][iy][iz];
+        }
+        Vec3_t const ueff = (den>0.0) ? (Vmix+((MRTVelShift)?(0.5*dt*Cs*Fsum):OrthoSys::O))/(Cs*den) : OrthoSys::O;
+
+        for (size_t il=0;il<Nl;il++)
+        {
+            if (IsSolid[il][ix][iy][iz])
+            {
+                for (size_t k=0;k<Nneigh;k++) Ftemp[il][ix][iy][iz][k] = F[il][ix][iy][iz][Op[k]];
+                continue;
+            }
+
+            double const rho = Rho[il][ix][iy][iz];
+            double const s_v = 1.0/Tau[il];
+
+            // The caller's extra moment space moments of this cell and layer,
+            // moment major (k*Nl*Nc + il*Nc + ic); frc goes inside the
+            // (I-S/2) factor, src outside it.
+            double frc[9], src[9];
+            for (size_t k=0;k<9;k++) frc[k] = (MRTFrc!=NULL) ? MRTFrc[k*Nl*Nc+il*Nc+ic] : 0.0;
+            for (size_t k=0;k<9;k++) src[k] = (MRTSrc!=NULL) ? MRTSrc[k*Nl*Nc+il*Nc+ic] : 0.0;
+
+            double f [9];
+            double fn[9];
+            for (size_t k=0;k<9;k++) f[k] = F[il][ix][iy][iz][k];
+            FLBM::MRTCollideD2Q9(f,rho,ueff(0),ueff(1),BForce[il][ix][iy][iz](0),BForce[il][ix][iy][iz](1),
+                             dt,s_rho,s_e,s_sai,s_j,s_q,s_v,frc,src,fn);
+            for (size_t k=0;k<9;k++) Ftemp[il][ix][iy][iz][k] = f[k]-fn[k];
+        }
+    }
+
+    // The CPU collide functions hand the result over by swapping the two
+    // population arrays (Solve does not swap them on this path); the CUDA
+    // kernels only fill Ftemp and Solve swaps pF/pFtemp for them.
+    double ***** tmp = F;
+    F = Ftemp;
+    Ftemp = tmp;
+}
+
+// Single component (single fluid) MRT collide: the same nine moment operator as
+// CollideMP_MRTD2Q9, with that routine's layer loop and mass weighted mixture
+// velocity degenerating to one fluid.  It is a separate entry point for the
+// same reason CollideSC and CollideMP are separate: the operator a case selects
+// is then visible in its source, and a layer count the name does not fit throws
+// instead of silently averaging.  For Nl==1 the two produce identical numbers.
+inline void Domain::CollideMRTD2Q9 ()
+{
+    if (Nl!=1) throw new Fatal("Domain::CollideMRTD2Q9: the single component MRT collide needs Nl==1 (Nl = %zd); use CollideMP_MRTD2Q9 for several fluids",Nl);
+    CollideMP_MRTD2Q9();
+}
+
+#ifdef USE_CUDA
+inline void Domain::CollideMRTD2Q9_CU ()
+{
+    if (Nl!=1) throw new Fatal("Domain::CollideMRTD2Q9_CU: the single component MRT collide needs Nl==1 (Nl = %zd); use CollideMP_MRTD2Q9_CU for several fluids",Nl);
+    CollideMP_MRTD2Q9_CU();
+}
+#endif
+
+// Single component entry point of the D3Q15 MRT, the counterpart of
+// CollideMRTD2Q9: the multicomponent collide already handles one layer (it
+// loops over Nl), so this is the guard that spells the contract out and gives
+// the scheme its own name.  A case with Nl==1 can call either one.
+inline void Domain::CollideMRTD3Q15 ()
+{
+    if (Nl!=1) throw new Fatal("Domain::CollideMRTD3Q15: the single component MRT collide needs Nl==1 (Nl = %zd); use CollideMP_MRTD3Q15 for several fluids",Nl);
+    CollideMP_MRTD3Q15();
+}
+
+inline void Domain::CollideMP_MRTD3Q15 ()
+{
+    // Multiple-relaxation-time collision of the multicomponent model on the
+    // D3Q15 lattice.  The per cell arithmetic is FLBM::MRTCollideD3Q15
+    // (lib/flbm/lbm.cuh), shared with the CUDA kernel cudaCollideMP_MRTD3Q15,
+    // so both backends evaluate the same expressions and this function only
+    // supplies the layout, the shared velocity and the solid bounce-back.
+    //
+    // The built-in collide carries no model term at all (the same is true of
+    // the D2Q9 one).  A model that wants its own source terms writes them into
+    // the 15 moments of MRTFrc/MRTSrc from its force (or step) pass, which Solve
+    // runs right before this collide (see CollideMP_MRTD2Q9 for the contract).
+    // Note that a source written for the nine-moment set does not carry over:
+    // the moment rows of the two lattices are different.
+    if (Nneigh!=15) throw new Fatal("Domain::CollideMP_MRTD3Q15: the MRT moment matrix is D3Q15 only (Nneigh = %zd)",Nneigh);
+    if (Nl>3)       throw new Fatal("Domain::CollideMP_MRTD3Q15: at most 3 layers are supported (Nl = %zd)",Nl);
+    //The source moments are data, not a pass: the model fills MRTFrc/MRTSrc
+    //in its force (or step) pass, which Solve always runs before this collide.
+
+    size_t nx = Ndim(0);
+    size_t ny = Ndim(1);
+    size_t nz = Ndim(2);
+    size_t Nc = nx*ny*nz;
+
+    #ifdef USE_OMP
+    #pragma omp parallel for schedule(static) num_threads(Nproc)
+    #endif
+    for (size_t ix=0;ix<nx;ix++)
+    for (size_t iy=0;iy<ny;iy++)
+    for (size_t iz=0;iz<nz;iz++)
+    {
+        size_t const ic = ix+iy*nx+iz*nx*ny;
+        // Shared velocity of this cell, as in the D2Q9 collide: the streaming
+        // pass stores Vel = Cs u, and MRTVelShift adds the dt F/(2 rho) half
+        // step of the reference scheme (see CollideMP_MRTD2Q9).
+        Vec3_t Vmix = OrthoSys::O;
+        Vec3_t Fsum = OrthoSys::O;
+        double den  = 0.0;
+        for (size_t il=0;il<Nl;il++)
+        {
+            Vmix += Rho[il][ix][iy][iz]*Vel[il][ix][iy][iz];
+            den  += Rho[il][ix][iy][iz];
+            if (MRTVelShift) Fsum += BForce[il][ix][iy][iz];
+        }
+        Vec3_t const ueff = (den>0.0) ? (Vmix+((MRTVelShift)?(0.5*dt*Cs*Fsum):OrthoSys::O))/(Cs*den) : OrthoSys::O;
+
+        for (size_t il=0;il<Nl;il++)
+        {
+            if (IsSolid[il][ix][iy][iz])
+            {
+                for (size_t k=0;k<Nneigh;k++) Ftemp[il][ix][iy][iz][k] = F[il][ix][iy][iz][Op[k]];
+                continue;
+            }
+
+            double const rho = Rho[il][ix][iy][iz];
+            double const s_v = 1.0/Tau[il];
+
+            // The caller's extra moment space moments of this cell and layer,
+            // moment major (k*Nl*Nc + il*Nc + ic); frc goes inside the
+            // (I-S/2) factor, src outside it.
+            double frc[15], src[15];
+            for (size_t k=0;k<15;k++) frc[k] = (MRTFrc!=NULL) ? MRTFrc[k*Nl*Nc+il*Nc+ic] : 0.0;
+            for (size_t k=0;k<15;k++) src[k] = (MRTSrc!=NULL) ? MRTSrc[k*Nl*Nc+il*Nc+ic] : 0.0;
+
+            double f [15];
+            double fn[15];
+            for (size_t k=0;k<15;k++) f[k] = F[il][ix][iy][iz][k];
+            FLBM::MRTCollideD3Q15(f,rho,ueff(0),ueff(1),ueff(2),
+                                  BForce[il][ix][iy][iz](0),BForce[il][ix][iy][iz](1),BForce[il][ix][iy][iz](2),
+                                  dt,s_rho,s_e,s_sai,s_j,s_q,s_v,s_pi,frc,src,fn);
+            for (size_t k=0;k<15;k++) Ftemp[il][ix][iy][iz][k] = f[k]-fn[k];
+        }
+    }
+
+    // Same hand-over as every other CPU collide: swap here, Solve does not.
     double ***** tmp = F;
     F = Ftemp;
     Ftemp = tmp;
@@ -2253,13 +2422,6 @@ inline void Domain::UpLoadDevice(size_t Nc)
        lbmaux.EEk[nn]      = EEk[nn]   ; 
        lbmaux.W  [nn]      = W  [nn]   ;
        lbmaux.Op [nn]      = Op [nn]   ;
-       if (S.Size()==0) continue;
-       lbmaux.S  [nn]      = S  (nn)   ;
-       for (size_t mm=0;mm<Nneigh;mm++)
-       {
-           lbmaux.M [mm + nn*Nneigh] = M   (nn,mm);
-           lbmaux.Mi[mm + nn*Nneigh] = Minv(nn,mm);
-       }
     }
     
     thrust::host_vector<real>  hF             (Nl*Ncells*Nneigh);
@@ -2417,6 +2579,57 @@ inline void LaunchCollideMP (size_t Nneigh, size_t Nblk, size_t Nthread, bool co
     }
 }
 
+inline void LaunchCollideMP_MRTD2Q9 (size_t Nneigh, size_t Nblk, size_t Nthread, bool const * IsSolid, real * F, real * Ftemp,
+        real3 * BForce, real3 * Vel, real * Rho, real * MRTSrc, real * MRTFrc,
+        real s_rho, real s_e, real s_sai, real s_j, real s_q, bool const velshift, FLBM::lbm_aux * lbmaux)
+{
+    // D2Q9 only: the moment matrix in lib/flbm/lbm.cuh is 9x9.  MRTSrc and
+    // MRTFrc may each be NULL, which silences that channel.
+    if (Nneigh==9) cudaCollideMP_MRTD2Q9<9><<<Nblk,Nthread>>>(IsSolid,F,Ftemp,BForce,Vel,Rho,MRTSrc,MRTFrc,
+                                                          s_rho,s_e,s_sai,s_j,s_q,velshift,lbmaux);
+    else throw new Fatal("LaunchCollideMP_MRTD2Q9: the MRT moment matrix is D2Q9 only (Nneigh = %zd)",Nneigh);
+}
+
+#ifdef USE_CUDA
+inline void Domain::CollideMP_MRTD2Q9_CU ()
+{
+    // CUDA mirror of CollideMP_MRTD2Q9: the source moments arrive as data
+    // (Dom.pMRTFrc/pMRTSrc), filled by the model's force pass, then the kernel.
+    if (Nl>3) throw new Fatal("Domain::CollideMP_MRTD2Q9_CU: at most 3 layers are supported (Nl = %zd)",Nl);
+    LaunchCollideMP_MRTD2Q9(Nneigh,Ncells/Nthread+1,Nthread,pIsSolid,pF,pFtemp,pBForce,pVel,pRho,pMRTSrc,pMRTFrc,
+                        (real)s_rho,(real)s_e,(real)s_sai,(real)s_j,(real)s_q,MRTVelShift,plbmaux);
+}
+#endif
+
+inline void LaunchCollideMP_MRTD3Q15 (size_t Nneigh, size_t Nblk, size_t Nthread, bool const * IsSolid, real * F, real * Ftemp,
+        real3 * BForce, real3 * Vel, real * Rho, real * MRTSrc, real * MRTFrc,
+        real s_rho, real s_e, real s_sai, real s_j, real s_q, real s_pi, bool const velshift, FLBM::lbm_aux * lbmaux)
+{
+    // D3Q15 only: the moment matrix in lib/flbm/lbm.cuh is 15x15.  MRTSrc and
+    // MRTFrc may each be NULL, which silences that channel.
+    if (Nneigh==15) cudaCollideMP_MRTD3Q15<15><<<Nblk,Nthread>>>(IsSolid,F,Ftemp,BForce,Vel,Rho,MRTSrc,MRTFrc,
+                                                            s_rho,s_e,s_sai,s_j,s_q,s_pi,velshift,lbmaux);
+    else throw new Fatal("LaunchCollideMP_MRTD3Q15: the MRT moment matrix is D3Q15 only (Nneigh = %zd)",Nneigh);
+}
+
+#ifdef USE_CUDA
+inline void Domain::CollideMRTD3Q15_CU ()
+{
+    if (Nl!=1) throw new Fatal("Domain::CollideMRTD3Q15_CU: the single component MRT collide needs Nl==1 (Nl = %zd); use CollideMP_MRTD3Q15_CU for several fluids",Nl);
+    CollideMP_MRTD3Q15_CU();
+}
+
+inline void Domain::CollideMP_MRTD3Q15_CU ()
+{
+    // CUDA mirror of CollideMP_MRTD3Q15: the source moments arrive as data
+    // (Dom.pMRTFrc/pMRTSrc), filled by the model's force pass, then the kernel.
+    if (Nl>3) throw new Fatal("Domain::CollideMP_MRTD3Q15_CU: at most 3 layers are supported (Nl = %zd)",Nl);
+    LaunchCollideMP_MRTD3Q15(Nneigh,Ncells/Nthread+1,Nthread,pIsSolid,pF,pFtemp,pBForce,pVel,pRho,pMRTSrc,pMRTFrc,
+                             (real)s_rho,(real)s_e,(real)s_sai,(real)s_j,(real)s_q,(real)s_pi,MRTVelShift,plbmaux);
+}
+#endif
+
+
 inline void LaunchCollideAD (size_t Nneigh, size_t Nblk, size_t Nthread, bool const * IsSolid, real * F, real * Ftemp,
         real3 * BForce, real3 * Vel, real * Rho, FLBM::lbm_aux * lbmaux)
 {
@@ -2463,6 +2676,12 @@ inline void Domain::Solve(double Tf, double dtOut, ptDFun_t ptSetup, ptDFun_t pt
     printf("%s  Tau of Lattice %zd                 =  %g%s\n"       ,TERM_CLR2, i, Tau[i]                             , TERM_RST);
     }
     printf("%s  Simulated Time                   =  %g%s\n"       ,TERM_CLR2, Tf                                    , TERM_RST);
+    //A bad CollideMethod is a setup error: fail here instead of inside the
+    //first collide call, which would otherwise throw once per step.
+    if (CollideMethod==MRTD2Q9 &&(Nneigh!= 9||Nl>3))
+        throw new Fatal("Domain::Solve: CollideMethod = MRTD2Q9 needs the D2Q9 scheme and at most 3 layers (Nneigh = %zd, Nl = %zd)",Nneigh,Nl);
+    if (CollideMethod==MRTD3Q15&&(Nneigh!=15||Nl>3))
+        throw new Fatal("Domain::Solve: CollideMethod = MRTD3Q15 needs the D3Q15 scheme and at most 3 layers (Nneigh = %zd, Nl = %zd)",Nneigh,Nl);
     #ifdef USE_CUDA
     cudaDeviceProp prop;
     cudaGetDeviceProperties (&prop,0);
@@ -2554,104 +2773,178 @@ inline void Domain::Solve(double Tf, double dtOut, ptDFun_t ptSetup, ptDFun_t pt
             idx_out++;
         }
         #ifdef USE_CUDA
-        if (Solver==NavierStokes)
+        if (Solver==NavierStokes && pStepCU!=NULL)
         {
-            if (Nl==1)
+            //User step.  It replaces the force, collide, swaps and stream below
+            //and owns every swap; it must leave the post-step populations in
+            //Dom.pF.
+            (*pStepCU)((*this),UserData);
+        }
+        else
+        {
+            if (Solver==NavierStokes)
             {
-                if      (fabs(G[0]) >0.0) 
+                // Force pass.  It runs before the collision because the collision
+                // reads BForce, and the streaming pass at the end of the previous
+                // step has already zeroed it.
+                //
+                // A user-supplied pForceCU replaces the built-in Shan-Chen launch
+                // for every layer count: it is called with the domain and its
+                // context, accumulates into the device BForce through dom.pBForce
+                // and launches whatever kernels it needs with dom.Nthread.  It is
+                // responsible for its own device state.
+                if (pForceCU!=NULL)
                 {
-                    cudaApplyForcesSC<<<NCellPairs/Nthread+1,Nthread>>>(pCellPairs,pIsSolid,pBForce,pRho,plbmaux);
-                    //cudaDeviceSynchronize();
+                    (*pForceCU)((*this),UserData);
                 }
-                //cudaCollideSC_MRT<<<Nl*Ncells/256+1,256>>>(pIsSolid,pF,pFtemp,pBForce,pVel,pRho,plbmaux);
-                LaunchCollideSC(Nneigh,Nl*Ncells/Nthread+1,Nthread,pIsSolid,pF,pFtemp,pBForce,pVel,pRho,plbmaux);
-                //cudaDeviceSynchronize();
-            }
-            else 
-            {
-                if ((fabs(G[0])>1.0e-12)||(fabs(G[1])>1.0e-12)||(fabs(Gmix)>1.0e-12))
+                else if (Nl==1)
+                {
+                    if (fabs(G[0]) >0.0)
+                    {
+                        cudaApplyForcesSC<<<NCellPairs/Nthread+1,Nthread>>>(pCellPairs,pIsSolid,pBForce,pRho,plbmaux);
+                        //cudaDeviceSynchronize();
+                    }
+                }
+                else if ((fabs(G[0])>1.0e-12)||(fabs(G[1])>1.0e-12)||(fabs(Gmix)>1.0e-12))
                 {
                     cudaApplyForcesSCMP<<<NCellPairs/Nthread+1,Nthread>>>(pCellPairs,pIsSolid,pBForce,pRho,plbmaux);
                     //cudaDeviceSynchronize();
                 }
-
-                LaunchCollideMP(Nneigh,Ncells/Nthread+1,Nthread,pIsSolid,pF,pFtemp,pBForce,pVel,pRho,plbmaux);
+                // Collide pass.  A user-supplied pCollideCU replaces the built-in
+                // launch for every layer count; it writes Ftemp from F, so Solve
+                // still owns the swap and the streaming pass that follow.  Without
+                // a callback, CollideMethod picks the operator: SRT (the default)
+                // is the built-in BGK launch, and MRTD2Q9/MRTD3Q15 the mirrors
+                // CollideMP_MRTD2Q9_CU and CollideMP_MRTD3Q15_CU (the single
+                // component entry point is selected at Nl==1).
+                if      (pCollideCU!=NULL)       (*pCollideCU)((*this),UserData);
+                else if (CollideMethod==MRTD2Q9)
+                {
+                    if (Nl==1) CollideMRTD2Q9_CU();
+                    else       CollideMP_MRTD2Q9_CU();
+                }
+                else if (CollideMethod==MRTD3Q15)
+                {
+                    if (Nl==1) CollideMRTD3Q15_CU();
+                    else       CollideMP_MRTD3Q15_CU();
+                }
+                else if (Nl==1)                  LaunchCollideSC(Nneigh,Nl*Ncells/Nthread+1,Nthread,pIsSolid,pF,pFtemp,pBForce,pVel,pRho,plbmaux);
+                else                             LaunchCollideMP(Nneigh,Ncells/Nthread+1,Nthread,pIsSolid,pF,pFtemp,pBForce,pVel,pRho,plbmaux);
                 //cudaDeviceSynchronize();
             }
-        }
-        else if (Solver==AdvectionDiffusion)
-        {
-            LaunchCollideAD(Nneigh,Ncells/Nthread+1,Nthread,pIsSolid,pF,pFtemp,pBForce,pVel,pRho,plbmaux);
-        }
-        else if (Solver==PhaseFieldIce)
-        {
-            cudaCollidePFI<<<Ncells/Nthread+1,Nthread>>>(pIsSolid,pF,pFtemp,pBForce,pVel,pRho,plbmaux);
-        }
-        else if (Solver==PhaseField)
-        {
-            cudaCollidePF<<<Ncells/Nthread+1,Nthread>>>(pIsSolid,pF,pFtemp,pBForce,pVel,pRho,plbmaux);
-        }
-        else if (Solver==ShallowWater)
-        {
-            cudaCollideSW<<<Nl*Ncells/Nthread+1,Nthread>>>(pF,pFtemp,pBForce,pVel,pRho,plbmaux);
-        }
-
-        real * tmp = pF;
-        pF = pFtemp;
-        pFtemp = tmp;
-        if (Solver==PhaseFieldIce||Solver==PhaseField||Solver==ShallowWater)
-        {
-            // These solvers have their own macroscopic update, so the streaming
-            // stays a separate pass here.
-            cudaStream1<<<Nl*Ncells/Nthread+1,Nthread>>>(pF,pFtemp,pBForce,plbmaux);
-            //cudaDeviceSynchronize();
-
-            tmp = pF;
-            pF = pFtemp;
-            pFtemp = tmp;
-            if (Solver==PhaseFieldIce)
+            else if (Solver==AdvectionDiffusion)
             {
-                cudaStreamPFI2<<<Ncells/Nthread+1,Nthread>>>(pIsSolid,pF,pFtemp,pBForce,pVel,pRho,plbmaux);
+                LaunchCollideAD(Nneigh,Ncells/Nthread+1,Nthread,pIsSolid,pF,pFtemp,pBForce,pVel,pRho,plbmaux);
+            }
+            else if (Solver==PhaseFieldIce)
+            {
+                cudaCollidePFI<<<Ncells/Nthread+1,Nthread>>>(pIsSolid,pF,pFtemp,pBForce,pVel,pRho,plbmaux);
             }
             else if (Solver==PhaseField)
             {
-                cudaStreamPF2<<<Ncells/Nthread+1,Nthread>>>(pIsSolid,pF,pFtemp,pBForce,pVel,pRho,plbmaux);
+                cudaCollidePF<<<Ncells/Nthread+1,Nthread>>>(pIsSolid,pF,pFtemp,pBForce,pVel,pRho,plbmaux);
+            }
+            else if (Solver==ShallowWater)
+            {
+                cudaCollideSW<<<Nl*Ncells/Nthread+1,Nthread>>>(pF,pFtemp,pBForce,pVel,pRho,plbmaux);
+            }
+
+            real * tmp = pF;
+            pF = pFtemp;
+            pFtemp = tmp;
+            if (Solver==PhaseFieldIce||Solver==PhaseField||Solver==ShallowWater)
+            {
+                // These solvers have their own macroscopic update, so the streaming
+                // stays a separate pass here.
+                cudaStream1<<<Nl*Ncells/Nthread+1,Nthread>>>(pF,pFtemp,pBForce,plbmaux);
+                //cudaDeviceSynchronize();
+
+                tmp = pF;
+                pF = pFtemp;
+                pFtemp = tmp;
+                if (Solver==PhaseFieldIce)
+                {
+                    cudaStreamPFI2<<<Ncells/Nthread+1,Nthread>>>(pIsSolid,pF,pFtemp,pBForce,pVel,pRho,plbmaux);
+                }
+                else if (Solver==PhaseField)
+                {
+                    cudaStreamPF2<<<Ncells/Nthread+1,Nthread>>>(pIsSolid,pF,pFtemp,pBForce,pVel,pRho,plbmaux);
+                }
+                else
+                {
+                    cudaStreamSW2<<<Nl*Ncells/Nthread+1,Nthread>>>(pIsSolid,pF,pFtemp,pBForce,pVel,pRho,plbmaux);
+                }
             }
             else
             {
-                cudaStreamSW2<<<Nl*Ncells/Nthread+1,Nthread>>>(pIsSolid,pF,pFtemp,pBForce,pVel,pRho,plbmaux);
+                // Streaming + Rho/Vel/BForce update in a single fused pass.  After
+                // the swap pF holds the post-collision populations and pFtemp is the
+                // destination the fused kernel streams into; swapping back afterwards
+                // leaves pF post-stream, exactly as the old
+                // Stream1 / swap / Stream2 sequence did.
+                //
+                // A user-supplied pStreamCU replaces the fused launch for the
+                // NavierStokes solver: it must stream pF into pFtemp and leave the
+                // macroscopic fields current; Solve still owns both swaps.  The
+                // other solvers keep their own streaming sequence above.
+                if (Solver==NavierStokes && pStreamCU!=NULL) (*pStreamCU)((*this),UserData);
+                else LaunchFusedStreamMacro(Nneigh,Nl*Ncells/Nthread+1,Nthread,pIsSolid,pF,pFtemp,pBForce,pVel,pRho,plbmaux);
+                tmp = pF;
+                pF = pFtemp;
+                pFtemp = tmp;
             }
-        }
-        else
-        {
-            // Streaming + Rho/Vel/BForce update in a single fused pass.  After
-            // the swap pF holds the post-collision populations and pFtemp is the
-            // destination the fused kernel streams into; swapping back afterwards
-            // leaves pF post-stream, exactly as the old
-            // Stream1 / swap / Stream2 sequence did.
-            LaunchFusedStreamMacro(Nneigh,Nl*Ncells/Nthread+1,Nthread,pIsSolid,pF,pFtemp,pBForce,pVel,pRho,plbmaux);
-            tmp = pF;
-            pF = pFtemp;
-            pFtemp = tmp;
         }
         //cudaDeviceSynchronize();
         #else
-        if (Nl==1)
+        //User step.  pStep replaces the whole NavierStokes step below and owns
+        //every swap; NULL leaves the three stages individually replaceable.
+        if (pStep!=NULL)
         {
-            if      (fabs(G[0]) >1.0e-12) ApplyForcesSC();
-            else if (fabs(Gs[0])>1.0e-12) ApplyForcesSCSS();
-            CollideSC();
-            //CollideMRT();
-            //CollideEFS_SRT();
-            StreamSC();
-            //StreamEFS_SRT();
+            (*pStep)((*this),UserData);
         }
         else
         {
-            if ((fabs(G[0])>1.0e-12)||(fabs(G[1])>1.0e-12)) ApplyForcesSCMP();
-            else ApplyForcesMP();
-            CollideMP();
-            StreamMP();
+            // Force pass.  It runs before the collision because the collision
+            // reads BForce, and the previous streaming pass (StreamSC/StreamMP)
+            // has already zeroed it.  A user pass is called for every layer
+            // count and accumulates into BForce.
+            if (pForce!=NULL) (*pForce)((*this),UserData);
+            else if (Nl==1)
+            {
+                if      (fabs(G[0]) >1.0e-12) ApplyForcesSC();
+                else if (fabs(Gs[0])>1.0e-12) ApplyForcesSCSS();
+            }
+            else
+            {
+                if ((fabs(G[0])>1.0e-12)||(fabs(G[1])>1.0e-12)) ApplyForcesSCMP();
+                else ApplyForcesMP();
+            }
+            // Collide pass.  pCollide replaces the built-in collide only: the
+            // streaming pass below still runs, as it does on the CUDA path.
+            // Without a callback, CollideMethod picks the operator: SRT (the
+            // default) is CollideSC/CollideMP, MRTD2Q9 and MRTD3Q15 are
+            // CollideMRTD2Q9/CollideMP_MRTD2Q9 and
+            // CollideMRTD3Q15/CollideMP_MRTD3Q15 (Nl==1 selects the first).
+            // The pointer is checked
+            // first, so an installed callback is never silently overridden.
+            if      (pCollide!=NULL)         (*pCollide)((*this),UserData);
+            else if (CollideMethod==MRTD2Q9)
+            {
+                if (Nl==1) CollideMRTD2Q9();
+                else       CollideMP_MRTD2Q9();
+            }
+            else if (CollideMethod==MRTD3Q15)
+            {
+                if (Nl==1) CollideMRTD3Q15();
+                else       CollideMP_MRTD3Q15();
+            }
+            else if (Nl==1)                  CollideSC();
+            else                             CollideMP();
+            // Stream pass, including the Rho/Vel/BForce update.  A user pass
+            // owns its swap here, exactly as StreamSC/StreamMP do.
+            if      (pStream!=NULL) (*pStream)((*this),UserData);
+            else if (Nl==1)         StreamSC();
+            else                    StreamMP();
         }
         #endif
 
@@ -2688,20 +2981,5 @@ const Vec3_t Domain::LVELOCD3Q19 [19] =
     { 1, 1, 0}, {-1,-1, 0}, { 1,-1, 0}, {-1, 1, 0}, { 1, 0, 1}, {-1, 0,-1},
     { 1, 0,-1}, {-1, 0, 1}, { 0, 1, 1}, { 0,-1,-1}, { 0, 1,-1}, { 0,-1, 1}
 };
-const double Domain::MD3Q15 [15][15]  = { { 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0},
-                                          {-2.0,-1.0,-1.0,-1.0,-1.0,-1.0,-1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0},
-                                          {16.0,-4.0,-4.0,-4.0,-4.0,-4.0,-4.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0},
-                                          { 0.0, 1.0,-1.0, 0.0, 0.0, 0.0, 0.0, 1.0,-1.0, 1.0,-1.0, 1.0,-1.0, 1.0,-1.0},
-                                          { 0.0,-4.0, 4.0, 0.0, 0.0, 0.0, 0.0, 1.0,-1.0, 1.0,-1.0, 1.0,-1.0, 1.0,-1.0},
-                                          { 0.0, 0.0, 0.0, 1.0,-1.0, 0.0, 0.0, 1.0,-1.0, 1.0,-1.0,-1.0, 1.0,-1.0, 1.0},
-                                          { 0.0, 0.0, 0.0,-4.0, 4.0, 0.0, 0.0, 1.0,-1.0, 1.0,-1.0,-1.0, 1.0,-1.0, 1.0},
-                                          { 0.0, 0.0, 0.0, 0.0, 0.0, 1.0,-1.0, 1.0,-1.0,-1.0, 1.0, 1.0,-1.0,-1.0, 1.0},
-                                          { 0.0, 0.0, 0.0, 0.0, 0.0,-4.0, 4.0, 1.0,-1.0,-1.0, 1.0, 1.0,-1.0,-1.0, 1.0},
-                                          { 0.0, 2.0, 2.0,-1.0,-1.0,-1.0,-1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0},
-                                          { 0.0, 0.0, 0.0, 1.0, 1.0,-1.0,-1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0},
-                                          { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0,-1.0,-1.0,-1.0,-1.0},
-                                          { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0,-1.0,-1.0,-1.0,-1.0, 1.0, 1.0},
-                                          { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0,-1.0,-1.0, 1.0, 1.0,-1.0,-1.0},
-                                          { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0,-1.0,-1.0, 1.0,-1.0, 1.0, 1.0,-1.0} };
 }
 #endif

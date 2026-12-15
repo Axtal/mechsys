@@ -336,9 +336,6 @@ inline void Domain::AddFromJsonMesh (int Tag, char const * Filename, Vec3_t cons
 
     for (size_t iv=0; iv < BodyMesh->Verts.Size(); iv++)
     {   
-         //BodyMesh->Verts[iv]->C(0) *= (1.0+1.0e-4*(rand()/RAND_MAX-0.5));
-         //BodyMesh->Verts[iv]->C(1) *= (1.0+1.0e-4*(rand()/RAND_MAX-0.5));
-         //BodyMesh->Verts[iv]->C(2) *= (1.0+1.0e-4*(rand()/RAND_MAX-0.5));
          //BodyMesh->Verts[iv]->C += Vec3_t(0.5*Lx,0.5*Ly,0.5*Lz) + Xmin;
 
          Corners.Push(new Corner(&BodyMesh->Verts[iv]->C));
@@ -488,9 +485,6 @@ inline void Domain::AddFromOBJMesh (int Tag, char const * Filename, Vec3_t const
 
     for (size_t iv=0; iv < BodyMesh->Verts.Size(); iv++)
     {   
-         //BodyMesh->Verts[iv]->C(0) *= (1.0+1.0e-4*(rand()/RAND_MAX-0.5));
-         //BodyMesh->Verts[iv]->C(1) *= (1.0+1.0e-4*(rand()/RAND_MAX-0.5));
-         //BodyMesh->Verts[iv]->C(2) *= (1.0+1.0e-4*(rand()/RAND_MAX-0.5));
          //BodyMesh->Verts[iv]->C += Vec3_t(0.5*Lx,0.5*Ly,0.5*Lz) + Xmin;
         BodyMesh->Verts[iv]->C += mc;
         Corners.Push(new Corner(&BodyMesh->Verts[iv]->C));
@@ -608,10 +602,6 @@ inline void Domain::AddRectangularBeamMesh(int Tag, Vec3_t const & Xmin, Vec3_t 
 
     for (size_t iv=0; iv < BodyMesh->Verts.Size(); iv++)
     {   
-         BodyMesh->Verts[iv]->C(0) *= (1.0+1.0e-4*(rand()/RAND_MAX-0.5));
-         BodyMesh->Verts[iv]->C(1) *= (1.0+1.0e-4*(rand()/RAND_MAX-0.5));
-         BodyMesh->Verts[iv]->C(2) *= (1.0+1.0e-4*(rand()/RAND_MAX-0.5));
-
          BodyMesh->Verts[iv]->C += Vec3_t(0.5*Lx,0.5*Ly,0.5*Lz) + Xmin;
 
          Corners.Push(new Corner(&BodyMesh->Verts[iv]->C));

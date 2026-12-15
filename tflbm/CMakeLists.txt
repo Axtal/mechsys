@@ -33,6 +33,7 @@ SET(CUDAPROGS
     tclbm07
     tclbm08
     tclbm09
+    tclbm10
 )
 
 FOREACH(var ${PROGS})
