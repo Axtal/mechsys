@@ -205,7 +205,14 @@ is the normal one for `.cu`.
   from `lbmaux.Tau[3]`); both throw otherwise. The MRT relaxations are members
   with defaults `s_rho=1`, `s_e=1.1`, `s_sai=1.1`, `s_j=1`, `s_q=1.5` (plus
   `s_pi` for D3Q15). Unlike the built-in collide there is **no** entropic
-  limiter, so MRT can leave negative populations.
+  limiter, so MRT can leave negative populations. The `Domain::PosLim`
+  D2Q9 positivity fallback is enabled by default (`true`; `lbmaux.PosLim` on
+  CUDA) and scales the whole D2Q9 collision delta by the largest factor in [0,1] that keeps every
+  candidate post-collision population non-negative when the pre-collision
+  populations are non-negative; with zero mass moments (as in the SC model) it
+  preserves the cell density; any candidate still negative after scaling is set
+  to zero, as in the multiphase SRT fallback, and that repair changes the
+  density. It is not an entropic limiter.
 - **The MRT collide knows no model.** The case supplies its terms through two
   moment-space arrays, both **moment major**, `k*Nl*Ncells + il*Ncells + ic`,
   `Nneigh` entries per cell:
@@ -355,6 +362,11 @@ is the normal one for `.cu`.
   the `ptSetup` callback (which `Solve` runs once per step before the
   collision). `WriteXDMF` names the solute dataset `Concentration`
   (`Rhonames[1]`), not `Density_1`.
+- AD case `.h5` frames store **flat** datasets: `Concentration`/`Density`/
+  `Gamma` are `nx*ny` with **i fastest** (load as `reshape(ny,nx)` giving
+  `[iy,ix]`), `Velocity_j` is `3*nx*ny` **interleaved** `(cell,xyz)` (load as
+  `reshape(-1,3)`). A square grid cannot disambiguate the order from a mask
+  alone; check against known geometry.
 - **`ptSetup`/`ptReport` and every stage hook receive `Dom.UserData`,** one
   `void*` shared by all of them (there is no separate force-pass pointer any
   more). A driver that installs callbacks without assigning `Dom.UserData`

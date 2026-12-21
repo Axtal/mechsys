@@ -209,6 +209,11 @@ on the separate `.cu` source.
   AD case writes `BForce = rho_0*g` for layer 0 and zero for layer 1 every
   step — and since the AD branch never calls `pForce`/`pForceCU`,
   that write goes in the `ptSetup` callback.
+- AD case `.h5` frames store **flat** datasets: `Concentration`/`Density`/
+  `Gamma` are `nx*ny` with **i fastest** (`reshape(ny,nx)` -> `[iy,ix]`);
+  `Velocity_j` is `3*nx*ny` **interleaved** `(cell,xyz)` (`reshape(-1,3)`). A
+  square grid cannot disambiguate the order from the mask alone — check
+  against known geometry or a nonzero velocity component.
 - `ptSetup`/`ptReport` and every stage hook receive `Dom.UserData`, one shared
   `void*`; forgetting `Dom.UserData = &dat` segfaults the callbacks at the
   first output block.

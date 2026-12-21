@@ -964,7 +964,15 @@ the **caller owns** two flat arrays indexed `il*Ncells+ic` — `Vec3_t * FIntra`
 and `double * PsiFld` on the host, `real3 * pFIntra` and `real * pPsiFld` on the
 device — published by the force pass every step. With both `NULL` the collide is
 still correct as long as `sigma_ff` and `gamma_q` are zero. MRT has **no**
-entropic limiter (faithful to the reference), so populations may go negative.
+entropic limiter (faithful to the reference), so populations may go negative. The `Domain::PosLim` (default `true`; `lbmaux.PosLim` on CUDA)
+D2Q9 positivity fallback is enabled by default: when a candidate post-collision
+population `f[k]-fn[k]` would be negative, it scales the whole collision delta
+`fn` by the largest factor in `[0,1]` that keeps all nine populations
+non-negative when the pre-collision state is non-negative. Ordinary cells are
+untouched; with zero mass moments in `frc`/`src` the local density is unchanged.
+A candidate still negative after scaling is set to zero, matching the
+multiphase SRT fallback; that repair branch changes the density. This is a
+local limiter, not an entropic scheme. The D3Q15 collide has no such switch.
 
 The D3Q15 scheme has its own MRT collide, built by the same recipe from the
 15x15 moment matrix `m = (rho, e, e2, jx, qx, jy, qy, jz, qz, Nxx, Nyy-Nzz,

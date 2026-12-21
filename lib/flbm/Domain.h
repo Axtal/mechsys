@@ -267,6 +267,7 @@ public:
     double        s_q            = 1.5;        ///< Relaxation rate of both energy flux moments
     double        s_pi           = 1.0;        ///< D3Q15 only: rate of the third order moment Txyz = c_x c_y c_z (the legacy D3Q15 MRT used 8(2-1/tau)/(8-1/tau))
     bool          MRTVelShift    = false;      ///< MRT: add dt F/(2 rho) to the equilibrium velocity (the reference scheme's Eq. 11) instead of relying on s_j alone
+    bool          PosLim         = true;       ///< MRT D2Q9: positivity limiter (default); scales the collision delta and zero-clamps residual negative candidates
     //Extra moment space sources of the MRT collide.  They are data, not a pass:
     //the model fills them in its own force (or step) pass, which Solve always
     //runs before the collide, so no separate source callback is needed.
@@ -1796,7 +1797,7 @@ inline void Domain::CollideMP_MRTD2Q9 ()
             double fn[9];
             for (size_t k=0;k<9;k++) f[k] = F[il][ix][iy][iz][k];
             FLBM::MRTCollideD2Q9(f,rho,ueff(0),ueff(1),BForce[il][ix][iy][iz](0),BForce[il][ix][iy][iz](1),
-                             dt,s_rho,s_e,s_sai,s_j,s_q,s_v,frc,src,fn);
+                             dt,s_rho,s_e,s_sai,s_j,s_q,s_v,frc,src,fn,PosLim);
             for (size_t k=0;k<9;k++) Ftemp[il][ix][iy][iz][k] = f[k]-fn[k];
         }
     }
@@ -2403,6 +2404,7 @@ inline void Domain::UpLoadDevice(size_t Nc)
     lbmaux.Gmix      = Gmix;
     lbmaux.Cs        = Cs;
     lbmaux.Sc        = Sc;
+    lbmaux.PosLim    = PosLim;
     lbmaux.dt        = dt;
     lbmaux.dx        = dx;
     lbmaux.iter      = 0;

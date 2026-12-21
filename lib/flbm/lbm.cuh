@@ -161,6 +161,10 @@ FLBM_HD inline void MRTEquilibriumD2Q9 (double const rho, double const ux, doubl
 // off).  The result is written to `fn` as the *change* to subtract:
 //
 //     f_new[k] = f[k] - fn[k]
+//
+// The `poslim` argument scales that change when a candidate f[k]-fn[k] would
+// be negative; Domain::PosLim enables it by default.  It is not an entropic
+// scheme.
 FLBM_HD inline void MRTCollideD2Q9
 (
     double const f[9],
@@ -171,7 +175,8 @@ FLBM_HD inline void MRTCollideD2Q9
     double const s_j,   double const s_q, double const s_v,
     double const * frc,
     double const * src,
-    double       fn[9]
+    double       fn[9],
+    bool   const poslim
 )
 {
     double Sr[9], mf[9], meq[9], Mf[9], ms[9];
@@ -216,6 +221,37 @@ FLBM_HD inline void MRTCollideD2Q9
               - dt*((src!=NULL)?src[k]:0.0);
 
     MRTInverseD2Q9(ms,fn);
+
+    // Optional positivity limiter.  `fn` is the change to subtract, so the
+    // candidate post-collision population is f[k]-fn[k].  When that would go
+    // negative, scale the whole change by the largest factor in [0,1] that
+    // keeps every population non-negative whenever the pre-collision state is
+    // non-negative.  The full delta is scaled, so a nonzero mass moment in an
+    // optional frc/src is also scaled; with zero mass moments (the SC model)
+    // the local density is unchanged.  This is a local fallback, enabled by
+    // Domain::PosLim by default; away from a negative candidate it leaves the
+    // operator unchanged.
+    if (poslim)
+    {
+        double theta = 1.0;
+        for (size_t k=0;k<9;++k)
+        {
+            double const delta = fn[k];
+            if (delta<=0.0) continue;
+            if (f[k]<=0.0) { theta = 0.0; break; }
+            double const r = f[k]/delta;
+            if (r<theta) theta = r;
+        }
+        if (theta<1.0)
+            for (size_t k=0;k<9;++k) fn[k] *= theta;
+
+        // Match the SRT multiphase fallback: if a candidate is still negative
+        // (possible when the pre-collision f[k] was already negative, because
+        // the scaling above cannot make such a direction positive), set that
+        // population to zero rather than leaving it at the old negative value.
+        for (size_t k=0;k<9;++k)
+            if (f[k]-fn[k]<0.0) fn[k] = f[k];
+    }
 }
 
 
@@ -439,6 +475,7 @@ struct lbm_aux
     real       Tau[3];      ///< Collection of characteristic collision times
     real       Cs;          ///< Lattice speed
     real       Sc;          ///< Smagorinsky constant
+    bool       PosLim;      ///< MRT D2Q9: scale the collision delta and zero-clamp residual negative candidates
     real       dx;          ///< grid size
     real       dt;          ///< time step
     real       Time;        ///< Time clock
@@ -1534,7 +1571,7 @@ __global__ void cudaCollideMP_MRTD2Q9
         double fd[9], fnd[9];
         #pragma unroll
         for (size_t k=0;k<9;k++) fd[k] = f[k];
-        MRTCollideD2Q9(fd,rho,veff.x,veff.y,FF.x,FF.y,dt,s_rho,s_e,s_sai,s_j,s_q,s_v,frcd,srcd,fnd);
+        MRTCollideD2Q9(fd,rho,veff.x,veff.y,FF.x,FF.y,dt,s_rho,s_e,s_sai,s_j,s_q,s_v,frcd,srcd,fnd,lbmaux[0].PosLim);
         #pragma unroll
         for (size_t k=0;k<9;k++) Ftemp[FIDX(Ncells,Nneigh,il,k,ic)] = f[k]-(real)fnd[k];
     }

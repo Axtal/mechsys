@@ -291,8 +291,13 @@ FLBM code facts:
   derive from an arbitrary EOS, so the caller owns `Vec3_t * FIntra` /
   `double * PsiFld` (host) and `real3 * pFIntra` / `real * pPsiFld` (device),
   flat `il*Ncells+ic`, published every step by the force pass; `NULL` is fine
-  while `sigma_ff` and `gamma_q` are zero. No entropic limiter, so populations
-  may go negative.
+  while `sigma_ff` and `gamma_q` are zero. No entropic limiter, so
+  populations may go negative; `Domain::PosLim` (default true,
+  `lbmaux.PosLim` on CUDA) scales the D2Q9 collision delta by the largest
+  factor in [0,1] that keeps every candidate post-collision population
+  non-negative (ordinary cells untouched; zero-mass sources preserve density).
+  A candidate still negative after scaling is set to zero, matching the
+  multiphase SRT fallback; that repair branch changes the density.
 - MRT symbols carry their lattice scheme as a suffix (`MD2Q9`, `MRTCollideD2Q9`,
   `CollideMP_MRTD2Q9`, `cudaCollideMP_MRTD2Q9`, `CollideMP_MRTD3Q15`,
   `CollideMRTD3Q15`): the
@@ -336,6 +341,88 @@ FLBM code facts:
   as rich in CO2 as the gas at high pressure (1.07:1 at 20 MPa), and at large
   `G12` there is nothing dissolved to exsolve. Plot composition or `rho1` when
   the interface must be seen.
+- The calibrated pair's *interfacial tension* (`bench_ift`, `ift_344.csv`,
+  `ift_393.csv`) is measured from the discrete virial of the pair kernel
+  (sum `P_yy-P_xx` over the box / twice the interface length; verified against
+  the gradient formula on a single-component strip with `--check`: ratio
+  1.005 at T=0.284 and 1.023 at 0.18845). Conversion: `sigma_phys = sigma_lu
+  * 310.28e6 Pa * 3.968e-9 m = 1231.2 mN/m per lu` (the length factor of the
+  CEJ Table 1). The pair gives 124.2-124.5 mN/m over 0.6-6.3 MPa at 344.15 K
+  and 102.0-101.7 mN/m over 6-23 MPa at 393.15 K: *flat in pressure*, while
+  Cumicheo et al. 2014 Table 4 (`exp_dodecane_ift_344.csv`) falls from 20.72
+  to 2.26 mN/m over 0.1-11 MPa at 344.15 K. The pair overpredicts the tension
+  7.7x at 2.7 MPa and 13x at 6 MPa; even pure dodecane is 124 against 20.7.
+  `gamma_q` (the Phys. Fluids surface-tension term, absent from the CEJ
+  kernel, so 0 there) does lower it (bubble Laplace at 344 K: 0.070 lu at
+  gamma_q=0.4, 0.0234 at 0.8) but not the pressure dependence, and the planar
+  virial is blind to it (it is a collision-moment source, not a pair force:
+  `NeedsFld`). The Young-Laplace droplet/bubble at R=12-19 agrees with the
+  planar value to +-10%, droplet below, bubble above (Tolman-like), and its
+  free-intercept fit moves the apparent sigma to 0.12-0.13.
+- The `gamma_q` that gives the tension was also carried through the full
+  solubility curves: at 393.15 K the 7-point `bench_solubility` curve
+  (`--gammaq 0.86 --steps 500000 --tol 0`) agrees with `gamma_q=0` to 5e-7 in
+  `x2`, 1.2e-5 in p and 1e-5 in the bulk densities (trace `rho1` in the CO2
+  phase 5e-5); at 344.15 K the 10-point planar strip (`--tphys 344.15
+  --gammaq 0.86 --tol 2e-5`, `ift_344_gq86.csv`) agrees to 9e-7 in `x2`, 1.4e-5
+  in p and 1e-5 in the virial tension. Data in `LBM_SC/`
+  (`solubility_x2_vs_p_gq86.csv`, `solubility_x2_vs_p_gq0_500k.csv`,
+  `ift_344_gq86.csv`), figure `sim_dmin3/figs/sol_gq86.pdf`.
+- `gamma_q = 0.86` is the calibrated surface-tension coefficient: Laplace
+  bubbles (`R=18.7`, `L=160`, 344.15 K) give 19.8 / 19.7 / 19.1 mN/m at
+  0.62 / 2.72 / 6.36 MPa (`LBM_SC/ift_gq.csv`), the measured low-pressure
+  plateau, while the solubility is unchanged: `x2 = 0.0420 / 0.1752 / 0.3740`
+  at 344 K (same to 4-5 digits as `gamma_q=0`, densities within 2e-4) and
+  0.53976 against 0.53976 at 12.2 MPa / 393 K, 520 k steps (a 400 k
+  bench_solubility run is not converged there and shows a spurious 1% split
+  of PMix). `--gammaq` is accepted by bench_ift, bench_solubility and
+  bench_porous; the default stays 0 (CEJ kernel). Still no pressure decay.
+- The production dmin=3 cycle with the calibrated pair (`G12=0.005`,
+  `gamma_q=0.86`, `--radfloor 0.001`, 6->20->6 MPa, 6 TCRIT 2e-4, 12k ramps,
+  3e6 final hold, `--chunk 5000 --tol 2e-4 --every 25000`, frames every 5000)
+  ran 6 314 000 steps in 78 min (1354 steps/s, one GPU): hold ends at step
+  3 302 000 by the drift criterion with `x2_pore=0.6616`, top 15% `0.6120`
+  (equilibrium 0.7223; oil rows 40-70 at 0.685, rows 30-40 two-phase 0.818);
+  the release passes `x2=0.6520` (absolute excess 0.3301 at step 3 314 000)
+  and ends at `x2_pore=0.4446`, top `0.4940`, relative supersaturation 0.3814;
+  `a_gas=797` cells in rows 30-54 (0 detached clusters at any row); max
+  densities 8.0031 / 4.9563, `psi_min` 0.6691, no NaN, no negative radicand,
+  no clamped cell at the table rows. Report (15 pp, standalone):
+  `LBM_SC/sim_dmin3/sim_dmin3.pdf`, generator `sim_dmin3/figs.py`.
+- A minimum-throat-3 matrix (`bench_porous --dmin 3 --rand 230 --trap 30
+  --rc 12 --nring 6`, default seed) has 230 grains, 19 rings, porosity 0.473,
+  18017 pore cells (3270 in cavities), all connected, 0 one-cell throats; the
+  pore cells at Manhattan distance >=2 from a grain (13767, 76.4%) still
+  connect the buffer to row 195. Parameter sets at gamma_q = 0.86 must set
+  `--radfloor 0.001` in the porous runs: without it the dmin=3 runs die with
+  the whole fluid non-finite at 52000-80200 steps (seed 1 at 52000, default
+  12345 at 62000, seeds 7 and 2024 at 80000) and the dmin=6 matrix with
+  gamma_q=0.86 dies at 60000 too, always at p_buf ~17-20 MPa; the pure-fluid
+  planar at 23.17 MPa / 393 K is unchanged by gamma_q (x2=0.7276 both).
+  The gamma_q Q tensor is evaluated over the full psi stencil including solid
+  cells (psi=0); a variant that skipped solid neighbours in FillMRTSrc /
+  cudaSCGridMRTSrc diverged at 6 MPa within 6000 steps and was reverted (a
+  plain `git diff | git apply -R`). At 393.15 K the gamma_q=0.86 bubble at
+  12.2 MPa (R=18.62, L=160) gives sigma=16.6 mN/m against 101.9 with gamma_q=0.
+- No single parameter of the CEJ model fits both solubility and tension.
+  `gamma_q = 0.9` (bubble `R=18.7`, `L=160`, 344 K) gives 14.3 / 14.1 / 13.5
+  mN/m at 0.62 / 2.72 / 6.36 MPa (-5% over the range, experiment -54%) and
+  leaves `x2` and the densities unchanged. `kappa` is a pure lattice
+  rescaling: with the CEJ chain (`l ~ sqrt(kappa)`, `p ~ 1/kappa`,
+  `G12 ~ kappa` to keep the physical cross term), `kappa=0.05`/`0.2` give
+  `sigma_phys` 123.9/125.5 against 124.4 mN/m at 0.1 and the same state.
+  `sigma_ff` is the Maxwell-consistency coefficient: x0.5 -> NaN, x2 ->
+  sigma 90.9 mN/m but p_oil 2.85 vs 2.72 MPa and `rho1` in the gas
+  0.00106 -> 0.092. The interface is a dodecane step (`rho1` = 8.07 always,
+  gas 0.001): `(dpsi2/dpsi1)^2 ~ 0.3%`, so sigma is the pure-oil lattice
+  value and flat. Matching the measured decay needs a mixture EOS / PR
+  mixing rule (binary interaction) or an independent interface coefficient.
+- `PMix` (the Eq. 33 mixture pressure used by the solubility and IFT
+  drivers) must read `p_EOS(rho1) + p_EOS(rho2) + Gmix phi0 phi1`, with
+  `Gmix = Dom.Gmix` and the paper's cross coefficient `G~12 = 3 Gmix`, the
+  same 3W counting as `G_kk = 3 G[k]`. `cs^2 Gmix phi0 phi1` is three times
+  smaller and leaves a spurious 8-12 % gap between the bulk pressures; with
+  the right factor they agree to 0.01-0.06 % in both CSVs.
 - In a reservoir/buffer driver, measure the buffer pressure on the rows just
   above the prescribed ones (`nbc..nbc+3`), not over the whole buffer: a
   strongly repulsive pair pushes the oil/CO2 transition down into the buffer
@@ -371,6 +458,72 @@ FLBM code facts:
   taller one: the failure arrives in one chunk with `psi_min`, `n_clamped` and
   `a_gas` still healthy on the row before, so watch for a jump to NaN rather
   than for a warning.
+- A minimum pore width is a *construction* rule, not a patch on the wall force.
+  `bench_porous --dmin 6` (default) keeps the surface gap of two separate
+  grains (and of a grain and the top wall) at least `dmin`: an overlap up to
+  `--ovl` is one object, a gap of `dmin` is a channel, and the sliver between
+  the two is rejected. The ring cavities follow the same rule: with `M` grains
+  of radius `rg` on a circle of radius `Rc` the chords are `Rc-2rg`, so
+  `rg = (Rc-dmin-0.8)/2` makes every gap `dmin` and the cavity `Rc+dmin` wide.
+  A closed ring therefore needs `Rc > dmin+3`; with `Rc = dmin` the ring has no
+  grains at all.
+- The rings must be placed *before* the random grains (a ring needs a free disc
+  of radius `Rc+rg` that a dense packing would not leave); their grains join
+  the same `placed` list so the sliver rule keeps the random grains away. When
+  the rings came last, a ring grain landing 2-5 cells from a random one was the
+  only source of sub-`dmin` passages.
+
+- The open matrix also removes the wall-force divergence: the neutral and the
+  wetting (`--gs -0.03 --gs2 0.012 --radfloor 0.001`) 224x200 runs both went
+  5.84 M steps with `psi_min` 0.669-0.675, zero negative and zero non-finite
+  cells. The divergence of the tight cases was the one-cell throats, not the
+  length of the hold as such.
+- The *bottom* of the column reaches the phase equilibrium with the buffer in
+  ~2e5 steps: x2 = 0.715 at 20 MPa (tabulated 0.7223, 1 % below; at 6 MPa
+  0.322). The earlier "0.68, the table overshoots by 5 %" was an incomplete
+  loading of a diffusion-limited column, not the solubility of the model. The
+  whole-column relaxation is diffusion-limited with tau_top ~ 1.2-1.3 M steps
+  for 167 rows; a drift tol of 2e-4 per 5000 steps stops at 2.8 M with the top
+  at 0.632-0.644 (93 % of the way) while the bottom is already flat at 0.715.
+- The release is three times slower than the loading: the top decays as
+  0.322 + 0.35 exp(-t/3.7 M). After 3 M steps at 6 MPa half of the excess is
+  still in the oil (top 0.462, bottom 0.381); 1 % would need ~17 M steps.
+  During the hold the profile is bottom-heavy (0.715 -> 0.632); during the
+  release it inverts (0.38 -> 0.46).
+- On the open matrix no detached gas body forms, neutral or wetting: the gas
+  stays within ~7 rows of the buffer (max gas row 35-37, 220-320 cells). The
+  model nucleates no gas in a single-phase oil without a strong depletion site,
+  so the bubbles of the one-cell-throat cases were nucleated by those throats.
+  Seeing blobs on an open matrix needs a seed (`--seedbub`), a stronger
+  supersaturation or a smaller `--dmin`.
+- `GasClusters` in `bench_porous.cu` must classify the CO2-rich phase by the
+  **oil density** (`rho1 < 1.5` and `rho2 > 0.5`), never by the CO2 mole
+  fraction. At 20 MPa the oil itself reaches `x2 = 0.7223`, so an `x2 > 0.6`
+  cut also selects the CO2-rich oil (`rho1 ~ 7.5`, while the gas has
+  `rho1 ~ 0.1`); that cut produces spurious "detached ganglia" (connected
+  sheets of oil) that grow and vanish with the oil composition.
+- The single-throat gate (`--gate 1`, `--neck`) accepts a ring only if the
+  throat arc on the ring circle is one contiguous arc with at most
+  `neck + 10` cells and chord at most `neck + 7.0`: a three-cell rasterised
+  throat gives 8-10 arc cells and chord 6.2-7.9, while a ring with two or
+  more gaps gives at least 18 cells and is still rejected. A gate ring also
+  has to keep its bottom row above the reservoir, `cy - Rc - rg >= nbc + 1`,
+  because the ring may dip into the buffer but not into the prescribed rows.
+- The oil-repelling wall (`--gs < 0`, `Gs[0] > 0`) and the gradient term
+  (`--gammaq > 0`) are unstable together in a tight matrix: the force pass
+  goes non-finite at the wall in a few tens of thousands of steps, and the
+  radicand floor does not help. `--gs 0 --gs2 0.012 --gammaq 0.86` (CO2-only
+  wetting) and the old pair at `--gammaq 0.5` are stable. Diagnose by
+  toggling the two wall strengths and `gamma_q` one at a time.
+- With the throat read as a *passage* (two opposite fluid neighbours and two
+  solid ones, not a corner) the open 224x200 matrix (230 grains, 14 rings,
+  porosity 0.655) has zero one-cell throats. The remaining cells within 1.5
+  cells of a grain are dead-end cusps, not channels: a percolation test on
+  `scipy.ndimage.distance_transform_edt` shows that the set `d >= 3` (a 6-cell
+  corridor) still connects the buffer to row 194 and covers 61% of the pore
+  space, while `d >= 2` covers 82%. Measure the medium that way - a max-min
+  path to the *first* fluid row under the wall reads only the wall-adjacent
+  cell (d = 1) and is meaningless.
 - `Nthread` is the CUDA block size; `Nproc` affects host packing/transfers.
   There is no adaptive block-size controller.
 - A custom boundary kernel launched from `Setup` must use `dom.Nthread` for
@@ -480,6 +633,9 @@ smoke run; do not modify the checked-in test just to shorten it.
 
 ## 11. Memory maintenance
 
+- `LBM_SC` (the Peng-Robinson Shan-Chen model plus its benchmarks) is a code-and-reference-data repository: the tracked tree is the `*.cu`/`*.h` sources, the `Makefile`, the `.gitignore` and the experimental CSVs under `data/`; reports, tables, figures and run logs are untracked outputs.  The benchmark cases follow the MechSys case structure: the `Setup` callback for the boundary conditions and `Dom.Solve` for the stepping, with no report writers in the case files.
+
+- `SCGridForces.h`, `InterfacialG`: the solid-fluid term has the form of the fluid-fluid cross term, `F_w = -Gs PsiMix(rho_fluid) * psi_solid * 3 W C` with `psi_solid = 1` (the dense limit).  `Gs` is a coupling coefficient on the footing of `Gmix` (order `1e-2`), not a coefficient times a raw density.  The intra-component cohesion still pairs with the ghost density of the solid, so `bench_common.h`'s `FillGhost` fills each solid cell from the axial fluid neighbours first (the exact mirror of a flat wall; the eight directions are the fallback).
 At the end of a prompt, record only a durable **code** fact: architecture,
 API/invariant, build command, failure mode, or code fix. Do not write about an
 individual MechSys simulation or test: no case names as evidence, no run
